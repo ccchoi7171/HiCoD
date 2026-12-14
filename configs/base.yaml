@@ -32,9 +32,9 @@ training_strategy:
     is_generated: true
     latents_dir: latents
     conditions:
-      - type: spatial_crop
-        # Upstream example in pixels (y1, x1, y2, x2). Set for the training grid later.
-        spatial_region: [0, 0, 288, 576]
+      - type: mask
+        # Flexible batch key for the in-memory mask built from each observation box.
+        mask_dir: observation_mask
         probability: 1.0
   optimizer:
     gradient_checkpointing: true

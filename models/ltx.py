@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -20,16 +21,19 @@ from ltx_core.model.transformer import (
     Modality,
     TokenTimesteps,
 )
-from ltx_core.types import SpatioTemporalScaleFactors, VideoLatentShape
+from ltx_core.types import DenoiseMask, LatentState, SpatioTemporalScaleFactors, VideoLatentShape
 from ltx_trainer import model_loader
 from torch import Tensor, nn
 
 if TYPE_CHECKING:
     from ltx_core.text_encoders.gemma import EmbeddingsProcessor, LTXGemmaTextEncoder
     from ltx_pipelines.utils.model_paths import ModelPaths
+    from ltx_trainer.timestep_samplers import TimestepSampler
     from ltx_trainer.training_strategies.flexible import FlexibleStrategyConfig
+    from ltx_trainer.training_strategies.flexible.conditioning import ModalityProcessingResult
 
 ROOT = Path(__file__).resolve().parents[1]
+LatentBox = tuple[int, int, int, int]  # Half-open (y1, x1, y2, x2) on the full latent grid.
 
 
 class LTXVideo(nn.Module):
@@ -189,6 +193,98 @@ class LTXVideo(nn.Module):
 
     def unpatchify(self, tokens: Tensor, shape: torch.Size) -> Tensor:
         return self.patchifier.unpatchify(tokens, VideoLatentShape.from_torch_shape(shape))
+
+    def _place_observations(
+        self, canvas: Tensor, observations: Sequence[Tensor], boxes: Sequence[LatentBox]
+    ) -> Tensor:
+        """Fill a private canvas in place and return the observed token mask [B,N] on CPU."""
+        if self.patchifier.patch_size != (1, 1, 1):
+            raise ValueError("Flexible video masking requires patch_size=1")
+        if canvas.ndim != 5 or not canvas.is_floating_point() or not canvas.numel():
+            raise ValueError("Expected a nonempty floating latent canvas [B,C,T,H,W]")
+        batch, channels, frames, height, width = canvas.shape
+        if len(observations) != batch or len(boxes) != batch:
+            raise ValueError("Expected one observation and latent box per sample")
+
+        # LTX compacts denoising masks on the host. Use the same slices for values and mask.
+        observed = torch.zeros((batch, 1, frames, height, width), dtype=torch.bool, device="cpu")
+        for i, (crop, box) in enumerate(zip(observations, boxes, strict=True)):
+            y1, x1, y2, x2 = box
+            if not all(type(v) is int for v in box) or not (0 <= y1 < y2 <= height and 0 <= x1 < x2 <= width):
+                raise ValueError(f"Invalid latent box for sample {i}: {box}")
+            if crop.shape != (channels, frames, y2 - y1, x2 - x1) or not crop.is_floating_point():
+                raise ValueError(f"Observation {i} must match [C,T,box_height,box_width]")
+            region = (i, slice(None), slice(None), slice(y1, y2), slice(x1, x2))
+            canvas[region] = crop
+            observed[region] = True
+        return self.patchify(observed).squeeze(-1)
+
+    def spatial_training_sample(
+        self,
+        gt: Tensor,
+        observations: Sequence[Tensor],
+        boxes: Sequence[LatentBox],
+        *,
+        fps: float | Tensor,
+        context: Tensor,
+        context_mask: Tensor | None,
+        timestep_sampler: TimestepSampler,
+    ) -> ModalityProcessingResult:
+        """Prepare Flexible video inputs, velocity targets and a generated-only loss mask."""
+        from ltx_trainer.training_strategies.flexible.conditioning import process_modality
+        from ltx_trainer.training_strategies.flexible.config import MaskConditionConfig
+
+        video = self.strategy_config.video
+        if video is None or not video.is_generated or len(video.conditions) != 1:
+            raise ValueError("Expected generated video with a single observation mask")
+        condition = video.conditions[0]
+        if not isinstance(condition, MaskConditionConfig) or condition.probability != 1:
+            raise ValueError("Spatial observations require a mask with probability 1")
+
+        # Flexible restores clean tokens from its input. Replace the observed GT before noising.
+        canvas = gt.clone()
+        observed = self._place_observations(canvas, observations, boxes)
+        frames, height, width = canvas.shape[2:]
+        batch = {
+            "video_latents": {
+                "latents": canvas,
+                "num_frames": frames,
+                "height": height,
+                "width": width,
+                "fps": fps,
+            },
+            "conditions": {"video_prompt_embeds": context, "prompt_attention_mask": context_mask},
+            condition.mask_dir: {"mask": observed.to(canvas.device)},
+        }
+        result = process_modality(video, batch, "video", timestep_sampler, None, self.scale_factors)
+        assert result is not None
+        return result
+
+    def spatial_state(
+        self,
+        observations: Sequence[Tensor],
+        boxes: Sequence[LatentBox],
+        *,
+        canvas_size: tuple[int, int],
+        fps: float | Tensor,
+        frame_ids: Tensor | None = None,
+    ) -> LatentState:
+        """Build a GT-free LTX state on a latent (height, width) canvas before adding noise."""
+        if not len(observations) or observations[0].ndim != 4:
+            raise ValueError("Expected observation latents [C,T,h,w]")
+        first = observations[0]
+        canvas = first.new_zeros((len(observations), *first.shape[:2], *canvas_size))
+        observed = self._place_observations(canvas, observations, boxes)
+        denoise_mask = DenoiseMask((~observed).unsqueeze(-1).float()).compact(canvas.device)
+        positions, keyframes = self.positions(canvas, fps, frame_ids=frame_ids)
+        clean = self.patchify(canvas)
+        return LatentState(
+            latent=clean.clone(),
+            clean_latent=clean,
+            denoise_mask=denoise_mask,
+            positions=positions,
+            keyframes_mask=keyframes,
+        )
 
     def positions(
         self, latent: Tensor, fps: float | Tensor, *, frame_ids: Tensor | None = None

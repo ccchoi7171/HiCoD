@@ -71,9 +71,9 @@ velocity_grid = model.unpatchify(velocity, latent.shape)
 `model.pipeline_paths` exposes the three component paths as a split
 `ltx-pipelines` ModelPaths object. `model.strategy_config` combines them with
 the model-side settings from [video_outpainting_lora.yaml][preset] and returns
-a validated `FlexibleStrategyConfig`. The upstream example rectangle is in
-pixel coordinates. Replace it for the actual training grid. No dataset root
-or media is configured, and the model alone never applies a crop.
+a validated `FlexibleStrategyConfig`. HiCoD uses the per-sample `mask`
+condition with probability 1. The `mask_dir` value names an in-memory batch
+entry in the adapter below. No dataset root or mask files are required.
 
 Choose one of these calls on a fresh model.
 
@@ -100,12 +100,50 @@ rank and alpha 32, zero dropout and eight video attention projections.
 Fusion uses the supplied strength directly. Account for alpha/rank when
 applying a checkpoint trained with a different ratio.
 
+## Spatial observation conditioning
+
+Supply one independently encoded RGB crop latent `[C,T,h,w]` and one
+observed box per sample, in batch order. Boxes are half-open
+`(y1, x1, y2, x2)` integer coordinates on the full **latent** grid.
+Each box spans all supplied frames. This is an in-memory interface. A
+future cache reader will map metadata to these arguments.
+
+```python
+sample = model.spatial_training_sample(
+    gt, observations, boxes, fps=fps, context=context,
+    context_mask=mask, timestep_sampler=timestep_sampler,
+)
+video = sample.modality
+```
+
+`gt` has shape `[B,C,T,H,W]`. HiCoD replaces the observed cells in a
+private copy before calling [Flexible training][conditioning]
+`process_modality`. This ensures that LTX restores clean tokens from the
+independently encoded crops. Use post-connector text features, as returned
+by `encode_text()`. Pass the caller's LTX timestep sampler. Use
+`compute_modality_loss(pred, sample.targets, sample.loss_mask)` from the
+same module for generated tokens only.
+
+```python
+from ltx_pipelines.utils.helpers import post_process_latent, timesteps_from_mask
+
+state = model.spatial_state(observations, boxes, canvas_size=(H, W), fps=fps)
+denoise = state.denoise_mask.tensor
+timesteps = timesteps_from_mask(denoise, sigma)
+# For a proposed token update [B,N,C], restore every observed token.
+updated = post_process_latent(candidate, denoise, state.clean_latent)
+```
+
+`spatial_state` needs no GT. It returns an LTX `LatentState` with zeros in
+the generation region, ready for `ltx_core.components.noisers.GaussianNoiser`.
+The denoising mask is 1 for generated tokens and 0 for observations.
+Both paths keep observed tokens at timestep zero and use a single full-canvas
+sequence with original positions and unrestricted self-attention.
+
 ## Conditioning references
 
-- [Flexible training][conditioning] uses `spatial_crop` to keep a rectangle
-  of target tokens clean at timestep zero and exclude them from the loss.
-  Cached trainer features pass through the text connectors. The output of
-  `encode_text()` has already passed through those connectors.
+- The upstream `spatial_crop` example defines one rectangle in pixels.
+  HiCoD builds the equivalent mask for each sample with the video patchifier.
 - The [In-Outpainting IC-LoRA][card] uses LTX-2.3, reference video and a
   binary mask. The generic [IC-LoRA pipeline][ic] prepares reference tokens
   and optional attention strengths through [iclora_utils.py][helpers].
