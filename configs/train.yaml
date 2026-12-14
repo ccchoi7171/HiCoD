@@ -1,0 +1,23 @@
+base_config: configs/base.yaml
+cache: cache
+device: cuda
+precision: bf16
+seed: 1729
+
+# Optimizer steps, including steps already completed when resuming.
+steps: 5
+batch_size: 1
+num_workers: 0
+gradient_accumulation_steps: 1
+learning_rate: 0.0001
+weight_decay: 0.01
+max_grad_norm: 1.0
+
+checkpoint: outputs/checkpoints/adapter.safetensors
+save_every: 5
+resume: null
+log: outputs/train.jsonl
+
+# Optional fixed-batch flow loss. Use a separate matched cache for held-out validation.
+validation_cache: null
+validate_every: 0

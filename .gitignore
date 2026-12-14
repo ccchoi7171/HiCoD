@@ -3,6 +3,7 @@
 !/models/*.py
 /dataset/*
 /cache/*
+/inputs/*
 /outputs/*
 !/*/.gitkeep
 checkpoints/

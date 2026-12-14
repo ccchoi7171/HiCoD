@@ -36,6 +36,9 @@ training_strategy:
         # Flexible batch key for the in-memory mask built from each observation box.
         mask_dir: observation_mask
         probability: 1.0
+  timestep_sampling:
+    timestep_sampling_mode: shifted_logit_normal
+    timestep_sampling_params: {}
   optimizer:
     gradient_checkpointing: true
   validation:

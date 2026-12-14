@@ -1,8 +1,8 @@
 # HiCoD
 
 HiCoD is a video outpainting research project built on LTX-2.5 22B Dev.
-[LTXVideo](models/ltx.py) provides the shared video backbone. Training and
-sampling pipelines are pending.
+[LTXVideo](models/ltx.py) provides the shared video backbone. The baseline
+trains video-only LoRA adapters and extends an observed RGB clip on a larger canvas.
 
 ## Model setup
 
@@ -22,6 +22,111 @@ Place all three files directly in `models/` and keep their original filenames.
 | Transformer | `diffusion_models/ltx-2.5-22b-dev-transformer-bf16.safetensors` |
 | Video VAE | `vae/ltx-2.5-video-vae-bf16.safetensors` |
 | Gemma 4 12B with projection | `text_encoders/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors` |
+
+Install the dependencies from the repository root.
+
+```bash
+python -m pip install -r requirements.txt
+```
+
+## Development guidelines and paths
+
+All project paths in code, YAML, CLI arguments and saved settings are relative
+to the HiCoD repository root. Use `models.ltx.project_path` for resolution.
+Do not use the process working directory, absolute paths, paths escaping the
+root or another research checkout. Run the examples from the repository root.
+To launch elsewhere, first make the checkout importable, for example by running
+`export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"` from the root before
+changing directories. Moving the whole project preserves the configured paths.
+
+Keep tests and temporary experiments outside HiCoD. Git excludes local model
+weights, original media in `dataset/`, the training cache, inference inputs,
+checkpoints, logs and generated media. Use the pinned LTX packages without
+modifying their source.
+
+## Training
+
+Each sample must have the same filename stem in all four cache directories.
+The loader reads existing files directly and keeps observation tensors in a list.
+
+| Path under `cache/` | Contents |
+| --- | --- |
+| `latents/<id>.pt` | GT `latents` [C,T,H,W], `num_frames`, `height`, `width`, `fps` |
+| `observations/<id>.pt` | Same fields for an independently encoded RGB crop |
+| `conditions/<id>.pt` | Pre-connector video and audio prompt features plus binary prompt attention mask |
+| `mask_metadata/<id>.json` | Matching ID, exclusive xyxy pixel and latent boxes, canvas size, crop shape and FPS |
+
+Both prompt streams are used by the packed LTX connectors. Only the video
+context and processed text mask reach the DiT. The loader converts
+`bbox_latent` from `[x1,y1,x2,y2]` to the internal `(y1,x1,y2,x2)` convention.
+Use a common GT grid and text length within a batch.
+
+```bash
+python -m training.train --config configs/train.yaml
+```
+
+[train.yaml](configs/train.yaml) defaults to five AdamW steps at batch size
+one. Edit it for learning rate, weight decay, gradient accumulation, clipping,
+workers, interval, seed and output paths. Configure LoRA targets, rank, alpha,
+dropout, gradient checkpointing and timestep sampling in [base.yaml](configs/base.yaml).
+Each generated token in a video uses the same sampled sigma. The official
+masked flow loss is a temporary baseline. The JSONL log records loss, pre-clip
+gradient norm, a LoRA B matrix update, time and CUDA peak allocated memory.
+Step timing includes loading each batch, forward, backward and the optimizer.
+It excludes model setup, validation and checkpoint writes.
+Use `python -m training.train --help` for per-run overrides.
+
+The latest save writes `outputs/checkpoints/adapter.safetensors` with LTX
+adapter keys and LoRA metadata, plus `adapter.pt` for optimizer, step, sample
+order and RNG state. Keep the matching pair together for resume. The total
+step count includes completed steps. Resume restores the optimizer settings.
+For example, continue a five-step run through step ten and measure a fixed
+validation batch at step ten.
+
+```bash
+python -m training.train --config configs/train.yaml \
+    --resume outputs/checkpoints/adapter.safetensors --steps 10 --validate-every 10
+```
+
+Set `validation_cache` to a separate cache for held-out validation. When it is
+null the optional validation pass uses a training batch for a diagnostic only.
+
+## Inference
+
+Supply your own video in `inputs/` and set the prompt in YAML or with
+`--prompt`. The example assumes you have trained an adapter. Omit
+`--checkpoint` to use the base model with the default configuration.
+
+```bash
+python -m inference.infer --config configs/inference.yaml \
+    --input inputs/sample.mp4 \
+    --checkpoint outputs/checkpoints/adapter.safetensors \
+    --output outputs/sample_outpaint.mp4
+```
+
+[inference.yaml](configs/inference.yaml) controls the prompt, negative prompt,
+guidance, steps, output FPS and seed. See `python -m inference.infer --help`
+for per-run overrides. FPS sets playback speed and temporal positions without
+resampling. Set it to `null` to retain an integer source rate. For fractional
+input rates choose an integer output FPS for the LTX MP4 writer.
+Set `checkpoint: null` to run the base
+model without an adapter. Only RGB input is needed. The default resizes the
+observation to 1024×576 and extends it to the right on a 1280×576 canvas.
+Set `observation_size` to `null` to keep the source size or specify
+`[height, width]`. Set `outpaint_direction` to `right`, `left`, `top`,
+`bottom` or `center`. An explicit `observation_position: [x, y]` overrides
+the direction. The dimensions and origin must align with the VAE grid (32 px).
+
+With `frames: null` the full clip is processed in a single denoising sequence.
+A positive frame count selects a prefix. The causal VAE requires 1 + 8k frames.
+The default `pad` mode repeats the last frame only as needed and removes the
+padding after decoding. The `trim` option drops the unaligned tail.
+The YAML file next to the MP4 records the frame adjustment and run settings.
+The memory limit depends on the entire spatiotemporal grid.
+
+The sampler restores clean observed tokens at each step. VAE decoding can
+still change pixels. Enable `composite_observation_rgb` to paste the observed
+RGB frames after decoding and before lossy MP4 encoding. Output is video-only.
 
 ## Video model
 
@@ -73,7 +178,7 @@ velocity_grid = model.unpatchify(velocity, latent.shape)
 the model-side settings from [video_outpainting_lora.yaml][preset] and returns
 a validated `FlexibleStrategyConfig`. HiCoD uses the per-sample `mask`
 condition with probability 1. The `mask_dir` value names an in-memory batch
-entry in the adapter below. No dataset root or mask files are required.
+entry in the adapter below. The training loader constructs masks from boxes.
 
 Choose one of these calls on a fresh model.
 
@@ -105,8 +210,8 @@ applying a checkpoint trained with a different ratio.
 Supply one independently encoded RGB crop latent `[C,T,h,w]` and one
 observed box per sample, in batch order. Boxes are half-open
 `(y1, x1, y2, x2)` integer coordinates on the full **latent** grid.
-Each box spans all supplied frames. This is an in-memory interface. A
-future cache reader will map metadata to these arguments.
+Each box spans all supplied frames. [CachedDataset](training/data.py)
+maps cache metadata to these arguments.
 
 ```python
 sample = model.spatial_training_sample(

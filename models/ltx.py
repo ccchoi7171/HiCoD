@@ -36,6 +36,24 @@ ROOT = Path(__file__).resolve().parents[1]
 LatentBox = tuple[int, int, int, int]  # Half-open (y1, x1, y2, x2) on the full latent grid.
 
 
+def project_path(value: str | Path) -> Path:
+    """Resolve a project-relative path independently of the process working directory."""
+    path = (ROOT / value).resolve()
+    if Path(value).is_absolute() or not path.is_relative_to(ROOT):
+        raise ValueError(f"Use a path relative to the HiCoD root: {value}")
+    return path
+
+
+def adapter_weights(net: nn.Module) -> dict[str, Tensor]:
+    """Use the same adapter keys as FlexibleStrategy.collect_checkpoint."""
+    from peft import get_peft_model_state_dict
+
+    return {
+        "diffusion_model." + key.removeprefix("base_model.model."): value
+        for key, value in get_peft_model_state_dict(net).items()
+    }
+
+
 class LTXVideo(nn.Module):
     """Load components on demand. Call load_transformer() before collecting parameters."""
 
@@ -43,19 +61,20 @@ class LTXVideo(nn.Module):
 
     def __init__(
         self,
-        config: str | Path = ROOT / "configs/base.yaml",
+        config: str | Path = "configs/base.yaml",
         *,
         device: str | torch.device | None = None,
+        precision: str | None = None,
     ) -> None:
         super().__init__()
-        settings = yaml.safe_load(Path(config).read_text())
+        settings = yaml.safe_load(project_path(config).read_text())
         cfg = settings["model"]
         self._strategy = settings.get("training_strategy", {})
-        self.model_path = ROOT / cfg["model_path"]
-        self.vae_path = ROOT / cfg["video_vae_path"]
-        self.text_path = ROOT / cfg["text_encoder_path"]
+        self.model_path = project_path(cfg["model_path"])
+        self.vae_path = project_path(cfg["video_vae_path"])
+        self.text_path = project_path(cfg["text_encoder_path"])
         self.patchifier = VideoLatentPatchifier(cfg["patch_size"])
-        dtype = {"bf16": torch.bfloat16, "fp32": torch.float32}[cfg["precision"]]
+        dtype = {"bf16": torch.bfloat16, "fp32": torch.float32}[precision or cfg["precision"]]
         # Follow Module.to() even when no weights have been loaded yet.
         target = torch.empty(0, device=device or cfg["device"], dtype=dtype)
         self.register_buffer("_target", target, persistent=False)
@@ -99,20 +118,32 @@ class LTXVideo(nn.Module):
         *,
         train_lora: bool = False,
         loras: tuple[LoraPathStrengthAndSDOps, ...] = (),
+        adapter_path: str | Path | None = None,
     ) -> nn.Module:
         """Choose a plain, trainable LoRA or fused model on first load. Reuse it on forward."""
         if self.transformer is not None:
-            if train_lora or loras:
+            if train_lora or loras or adapter_path is not None:
                 raise RuntimeError("Choose adapters before the first Transformer load")
             return self.transformer
-        if train_lora and loras:
+        if (train_lora or adapter_path is not None) and loras:
             raise ValueError("Choose either a new trainable adapter or fused weights")
 
         strategy = None
-        if train_lora:
+        if train_lora or adapter_path is not None:
             from ltx_trainer.training_strategies.flexible import FlexibleStrategy
 
             cfg = self.strategy_config
+            if adapter_path is not None:
+                from ltx_trainer.training_strategies.shared_config import LoraConfig
+                from safetensors import safe_open
+
+                with safe_open(project_path(adapter_path), framework="pt") as f:
+                    metadata = f.metadata() or {}
+                if "hicod_lora" in metadata:
+                    saved = LoraConfig.model_validate_json(metadata["hicod_lora"])
+                    if train_lora and saved != cfg.lora:
+                        raise ValueError("Resume requires the same LoRA configuration")
+                    cfg = cfg.model_copy(update={"lora": saved})
             if cfg.training_mode != "lora" or cfg.audio is not None or cfg.quantization is not None:
                 raise ValueError("Expected a video-only LoRA strategy with no quantization")
             strategy = FlexibleStrategy(cfg)
@@ -123,15 +154,30 @@ class LTXVideo(nn.Module):
         selection = select_destinations("video", shell.persistent_metadata)
         builder = builder.with_sd_ops((LTXV_MODEL_COMFY_RENAMING_MAP, selection))
         for adapter in loras:
-            builder = builder.lora((Path(adapter.path),), adapter.strength, (adapter.sd_ops,))
+            builder = builder.lora((project_path(adapter.path),), adapter.strength, (adapter.sd_ops,))
 
         base = builder.build(device=self._target.device, dtype=self._target.dtype)
         if strategy is not None:
             # Reuse the pinned trainer's PEFT setup on the raw video module so
             # checkpoint keys match the trainer without loading a second backbone.
             base.requires_grad_(False)
-            base.set_gradient_checkpointing(strategy.config.optimizer.gradient_checkpointing)
+            base.set_gradient_checkpointing(train_lora and strategy.config.optimizer.gradient_checkpointing)
             self.transformer = strategy._setup_lora(base)
+            if adapter_path is not None:
+                from peft import set_peft_model_state_dict
+                from safetensors.torch import load_file
+
+                weights = load_file(project_path(adapter_path))
+                if weights.keys() != adapter_weights(self.transformer).keys():
+                    raise ValueError("LoRA keys do not match the video Transformer")
+                state = {k.removeprefix("diffusion_model."): v for k, v in weights.items()}
+                set_peft_model_state_dict(base, state)
+                if not all(
+                    torch.equal(v.cpu(), weights[k]) for k, v in adapter_weights(self.transformer).items()
+                ):
+                    raise ValueError("Failed to restore LoRA weights exactly")
+                if not train_lora:
+                    self.transformer.requires_grad_(False)
         else:
             self.transformer = base
         self.transformer.train(self.training)
@@ -180,13 +226,34 @@ class LTXVideo(nn.Module):
         if self._gemma is None:
             self._gemma = model_loader.load_text_encoder(self.text_path, device, dtype).requires_grad_(False)
         hidden = self._gemma.eval().encode(prompts)
-        if self._processor is None:
-            self._processor = model_loader.load_embeddings_processor(
-                self.pipeline_paths.embeddings_weight_paths, self.text_path, device, dtype
-            ).requires_grad_(False)
-        processor = self._processor.eval()
+        processor = self._embeddings_processor()
         outputs = [processor.process_hidden_states(states, mask) for states, mask in hidden]
         return torch.cat([o.video_encoding for o in outputs]), torch.cat([o.attention_mask for o in outputs])
+
+    def _embeddings_processor(self) -> EmbeddingsProcessor:
+        if self._processor is None:
+            self._processor = model_loader.load_embeddings_processor(
+                self.pipeline_paths.embeddings_weight_paths,
+                self.text_path,
+                self._target.device,
+                self._target.dtype,
+            ).requires_grad_(False)
+        return self._processor.eval()
+
+    @torch.no_grad()
+    def connect_text(self, conditions: dict[str, Tensor]) -> tuple[Tensor, Tensor]:
+        """Run Flexible's connectors once on cached pre-connector features."""
+        from ltx_core.text_encoders.gemma import convert_to_additive_mask
+
+        features = conditions["video_prompt_embeds"].to(self._target)
+        audio = conditions.get("audio_prompt_embeds")
+        mask = conditions["prompt_attention_mask"].to(features.device)
+        context, _, binary = self._embeddings_processor().create_embeddings(
+            features,
+            None if audio is None else audio.to(self._target),
+            convert_to_additive_mask(mask, features.dtype),
+        )
+        return context, binary
 
     def patchify(self, latent: Tensor) -> Tensor:
         return self.patchifier.patchify(latent)
