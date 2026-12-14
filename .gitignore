@@ -1,5 +1,6 @@
 # Local data and generated artifacts
 /models/*
+!/models/*.py
 /dataset/*
 /cache/*
 /outputs/*

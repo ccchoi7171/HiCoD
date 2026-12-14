@@ -1,0 +1,281 @@
+"""Shared LTX-2.5 video model. Inputs and outputs stay in LTX's native units."""
+
+from __future__ import annotations
+
+from functools import cached_property
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+import torch
+import yaml
+from ltx_core.components.patchifiers import VideoLatentPatchifier, get_pixel_coords
+from ltx_core.components.schedulers import LTX2Scheduler
+from ltx_core.devices import cleanup_accelerator_memory
+from ltx_core.loader import LoraPathStrengthAndSDOps, select_destinations
+from ltx_core.loader.shell import create_shell
+from ltx_core.loader.simple_builder import SimpleBuilder
+from ltx_core.model.transformer import (
+    LTXV_MODEL_COMFY_RENAMING_MAP,
+    LTXVideoOnlyModelConfigurator,
+    Modality,
+    TokenTimesteps,
+)
+from ltx_core.types import SpatioTemporalScaleFactors, VideoLatentShape
+from ltx_trainer import model_loader
+from torch import Tensor, nn
+
+if TYPE_CHECKING:
+    from ltx_core.text_encoders.gemma import EmbeddingsProcessor, LTXGemmaTextEncoder
+    from ltx_pipelines.utils.model_paths import ModelPaths
+    from ltx_trainer.training_strategies.flexible import FlexibleStrategyConfig
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class LTXVideo(nn.Module):
+    """Load components on demand. Call load_transformer() before collecting parameters."""
+
+    _target: Tensor
+
+    def __init__(
+        self,
+        config: str | Path = ROOT / "configs/base.yaml",
+        *,
+        device: str | torch.device | None = None,
+    ) -> None:
+        super().__init__()
+        settings = yaml.safe_load(Path(config).read_text())
+        cfg = settings["model"]
+        self._strategy = settings.get("training_strategy", {})
+        self.model_path = ROOT / cfg["model_path"]
+        self.vae_path = ROOT / cfg["video_vae_path"]
+        self.text_path = ROOT / cfg["text_encoder_path"]
+        self.patchifier = VideoLatentPatchifier(cfg["patch_size"])
+        dtype = {"bf16": torch.bfloat16, "fp32": torch.float32}[cfg["precision"]]
+        # Follow Module.to() even when no weights have been loaded yet.
+        target = torch.empty(0, device=device or cfg["device"], dtype=dtype)
+        self.register_buffer("_target", target, persistent=False)
+        self.transformer: nn.Module | None = None
+        self._encoder: nn.Module | None = None
+        self._decoder: nn.Module | None = None
+        self._gemma: LTXGemmaTextEncoder | None = None
+        self._processor: EmbeddingsProcessor | None = None
+
+    @cached_property
+    def scale_factors(self) -> SpatioTemporalScaleFactors:
+        return model_loader.read_video_scale_factors(self.vae_path)
+
+    @cached_property
+    def pipeline_paths(self) -> ModelPaths:
+        """Official split-pack paths for the Dev Transformer, Gemma and video VAE."""
+        from ltx_pipelines.utils.model_paths import ModelPaths
+
+        return ModelPaths.from_split(
+            transformer_path=str(self.model_path),
+            text_encoder_path=str(self.text_path),
+            video_vae_path=str(self.vae_path),
+        )
+
+    @cached_property
+    def strategy_config(self) -> FlexibleStrategyConfig:
+        """Validate the outpainting preset without building a trainer or opening data."""
+        from ltx_trainer.training_strategies.flexible import FlexibleStrategyConfig
+
+        paths = self.pipeline_paths
+        source = {
+            "model_path": paths.transformer(),
+            "text_encoder_path": paths.text_encoder(),
+            "video_vae_path": paths.video_vae(),
+        }
+        return FlexibleStrategyConfig.model_validate({**self._strategy, "model": source})
+
+    @torch.inference_mode(False)
+    def load_transformer(
+        self,
+        *,
+        train_lora: bool = False,
+        loras: tuple[LoraPathStrengthAndSDOps, ...] = (),
+    ) -> nn.Module:
+        """Choose a plain, trainable LoRA or fused model on first load. Reuse it on forward."""
+        if self.transformer is not None:
+            if train_lora or loras:
+                raise RuntimeError("Choose adapters before the first Transformer load")
+            return self.transformer
+        if train_lora and loras:
+            raise ValueError("Choose either a new trainable adapter or fused weights")
+
+        strategy = None
+        if train_lora:
+            from ltx_trainer.training_strategies.flexible import FlexibleStrategy
+
+            cfg = self.strategy_config
+            if cfg.training_mode != "lora" or cfg.audio is not None or cfg.quantization is not None:
+                raise ValueError("Expected a video-only LoRA strategy with no quantization")
+            strategy = FlexibleStrategy(cfg)
+
+        builder = SimpleBuilder(LTXVideoOnlyModelConfigurator, (self.model_path,))
+        # Select only video parameters from the shared audio/video checkpoint.
+        shell = create_shell(LTXVideoOnlyModelConfigurator, {"config": builder.model_config()})
+        selection = select_destinations("video", shell.persistent_metadata)
+        builder = builder.with_sd_ops((LTXV_MODEL_COMFY_RENAMING_MAP, selection))
+        for adapter in loras:
+            builder = builder.lora((Path(adapter.path),), adapter.strength, (adapter.sd_ops,))
+
+        base = builder.build(device=self._target.device, dtype=self._target.dtype)
+        if strategy is not None:
+            # Reuse the pinned trainer's PEFT setup on the raw video module so
+            # checkpoint keys match the trainer without loading a second backbone.
+            base.requires_grad_(False)
+            base.set_gradient_checkpointing(strategy.config.optimizer.gradient_checkpointing)
+            self.transformer = strategy._setup_lora(base)
+        else:
+            self.transformer = base
+        self.transformer.train(self.training)
+        return self.transformer
+
+    def release_auxiliaries(self) -> None:
+        """Drop frozen VAE and Gemma components without disturbing the Transformer."""
+        self._encoder = self._decoder = None
+        self._gemma = self._processor = None
+        cleanup_accelerator_memory(self._target.device)
+
+    @torch.no_grad()
+    def encode_video(self, video: Tensor) -> Tensor:
+        """Normalized RGB [B,3,F,H,W] in [-1,1] to [B,C,T,h,w]."""
+        t, h, w = self.scale_factors
+        if video.ndim != 5 or video.shape[1] != 3 or not video.is_floating_point():
+            raise ValueError("Expected floating RGB video [B,3,F,H,W]")
+        if (video.size(2) - 1) % t or video.size(3) % h or video.size(4) % w:
+            raise ValueError(f"Video requires 1 + k*{t} frames and spatial multiples of {h}x{w}")
+        if self._encoder is None:
+            self._encoder = model_loader.load_video_vae_encoder(
+                self.vae_path, self._target.device, self._target.dtype
+            ).requires_grad_(False)
+        return self._encoder.eval()(video.to(self._target))
+
+    @torch.no_grad()
+    def decode_video(self, latent: Tensor, *, generator: torch.Generator | None = None) -> Tensor:
+        """Decode [B,C,T,h,w] to floating RGB [B,3,F,H,W] in VAE units."""
+        if self._decoder is None:
+            decoder = model_loader.load_video_vae_decoder(
+                self.vae_path, self._target.device, self._target.dtype
+            )
+            if not isinstance(decoder, nn.Module):
+                raise TypeError("Expected an LTX video decoder module")
+            self._decoder = decoder.requires_grad_(False)
+        return self._decoder.eval()(latent.to(self._target), generator=generator)
+
+    @torch.no_grad()
+    def encode_text(self, prompts: str | list[str]) -> tuple[Tensor, Tensor]:
+        """Return video context [B,S,D] and the connector's binary mask [B,S]."""
+        if isinstance(prompts, str):
+            prompts = [prompts]
+        if not prompts:
+            raise ValueError("At least one prompt is required")
+        device, dtype = self._target.device, self._target.dtype
+        if self._gemma is None:
+            self._gemma = model_loader.load_text_encoder(self.text_path, device, dtype).requires_grad_(False)
+        hidden = self._gemma.eval().encode(prompts)
+        if self._processor is None:
+            self._processor = model_loader.load_embeddings_processor(
+                self.pipeline_paths.embeddings_weight_paths, self.text_path, device, dtype
+            ).requires_grad_(False)
+        processor = self._processor.eval()
+        outputs = [processor.process_hidden_states(states, mask) for states, mask in hidden]
+        return torch.cat([o.video_encoding for o in outputs]), torch.cat([o.attention_mask for o in outputs])
+
+    def patchify(self, latent: Tensor) -> Tensor:
+        return self.patchifier.patchify(latent)
+
+    def unpatchify(self, tokens: Tensor, shape: torch.Size) -> Tensor:
+        return self.patchifier.unpatchify(tokens, VideoLatentShape.from_torch_shape(shape))
+
+    def positions(
+        self, latent: Tensor, fps: float | Tensor, *, frame_ids: Tensor | None = None
+    ) -> tuple[Tensor, Tensor]:
+        """Return RoPE bounds [B,3,N,2] and first-frame flags [B,N,1].
+
+        fps is scalar or per video [B]. frame_ids are original latent indices [T] or [B,T].
+        """
+        shape = VideoLatentShape.from_torch_shape(latent.shape)
+        rates = torch.as_tensor(fps, dtype=torch.float64)
+        if rates.numel() not in (1, shape.batch) or not torch.all(torch.isfinite(rates) & (rates > 0)):
+            raise ValueError("Expected one positive finite FPS value or one per video")
+        bounds = self.patchifier.get_patch_grid_bounds(shape, latent.device)
+        if frame_ids is not None:
+            if frame_ids.shape not in ((shape.frames,), (shape.batch, shape.frames)):
+                raise ValueError("frame_ids must have shape [T] or [B,T]")
+            if frame_ids.dtype not in (torch.int32, torch.int64) or (frame_ids < 0).any():
+                raise ValueError("frame_ids must be nonnegative integers")
+            # Replace temporal bounds before the causal VAE correction, even if frame 0 is absent.
+            bounds = bounds.clone()
+            ids = frame_ids.to(bounds)
+            temporal = bounds[:, 0].view(shape.batch, shape.frames, -1, 2)
+            temporal.copy_(torch.stack((ids, ids + 1), -1).unsqueeze(-2))
+        keyframes = (bounds[:, 0, :, :1] == 0).float()
+        coords = get_pixel_coords(bounds, self.scale_factors, causal_fix=True).float()
+        # Match flexible.conditioning.positions_for on both CPU and CUDA.
+        rates = rates.reshape(-1, 1, 1).to(latent.device)
+        if latent.is_cuda:
+            coords[:, 0] *= rates.reciprocal().float()
+        else:
+            coords[:, 0] /= rates.float()
+        return coords, keyframes
+
+    def sigmas(self, steps: int, latent: Tensor) -> Tensor:
+        """Use the official token-count shift on an unpatchified latent."""
+        if steps < 1 or latent.ndim != 5:
+            raise ValueError("Expected positive steps and a [B,C,T,h,w] latent")
+        return LTX2Scheduler().execute(steps=steps, latent=latent, stretch=steps > 1).to(latent.device)
+
+    def forward(
+        self,
+        tokens: Tensor,
+        *,
+        context: Tensor,
+        sigma: Tensor | float,
+        positions: Tensor,
+        keyframes_mask: Tensor,
+        context_mask: Tensor | None = None,
+        timesteps: Tensor | TokenTimesteps | None = None,
+    ) -> Tensor:
+        """Predict video velocity [B,N,C]. LTX applies timestep scaling and 3D RoPE internally."""
+        batch, count, _ = tokens.shape
+        device = self._target.device
+        if positions.shape != (batch, 3, count, 2) or keyframes_mask.shape != (batch, count, 1):
+            raise ValueError("Position bounds and keyframe flags must match the video tokens")
+        if context.ndim != 3 or context.size(0) != batch:
+            raise ValueError("Expected one text context per video")
+        if context_mask is not None and context_mask.shape != context.shape[:2]:
+            raise ValueError("Expected a binary text mask [B,S]")
+        sigma = torch.as_tensor(sigma, dtype=torch.float32, device=device)
+        if sigma.ndim > 1 or sigma.numel() not in (1, batch):
+            raise ValueError("Expected scalar sigma or one sigma per video")
+        sigma = sigma.expand(batch)
+        if timesteps is None:
+            timesteps = TokenTimesteps(sigma[:, None])
+        elif isinstance(timesteps, Tensor):
+            timesteps = TokenTimesteps(timesteps)
+        values, indices = timesteps.values, timesteps.indices
+        if indices is None:
+            if values.shape not in ((batch, 1), (batch, count), (batch, count, 1)):
+                raise ValueError("Expected [B,1], [B,N] or [B,N,1] timesteps")
+        elif values.ndim != 2 or values.size(0) != batch or indices.shape != (batch, count):
+            raise ValueError("Expected a [B,K] timestep table and [B,N] indices")
+        elif indices.dtype not in (torch.int32, torch.int64):
+            raise ValueError("Timestep indices must be integers")
+        video = Modality(
+            latent=tokens.to(self._target),
+            context=context.to(self._target),
+            context_mask=None if context_mask is None else context_mask.to(device=device, dtype=torch.long),
+            sigma=sigma,
+            timesteps=TokenTimesteps(
+                values.to(device=device, dtype=torch.float32),
+                None if indices is None else indices.to(device=device, dtype=torch.long),
+                timesteps.zero_index,
+            ),
+            positions=positions.to(device=device, dtype=torch.float32),
+            keyframes_mask=keyframes_mask.to(device),
+        )
+        velocity, _ = self.load_transformer()(video=video, audio=None, perturbations=None)
+        return velocity

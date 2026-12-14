@@ -1,3 +1,6 @@
-# Configuration and model file inspection
 PyYAML==6.0.4
 safetensors==0.8.0
+torch==2.11.0
+ltx-core @ git+https://github.com/Lightricks/LTX-2.git@c3a7efb18256cba2d76cc32f5b47811d7c9ad642#subdirectory=packages/ltx-core
+ltx-trainer @ git+https://github.com/Lightricks/LTX-2.git@c3a7efb18256cba2d76cc32f5b47811d7c9ad642#subdirectory=packages/ltx-trainer
+ltx-pipelines @ git+https://github.com/Lightricks/LTX-2.git@c3a7efb18256cba2d76cc32f5b47811d7c9ad642#subdirectory=packages/ltx-pipelines
