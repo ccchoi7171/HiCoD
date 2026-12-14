@@ -1,0 +1,23 @@
+# Local data and generated artifacts
+/models/*
+/dataset/*
+/cache/*
+/outputs/*
+!/*/.gitkeep
+checkpoints/
+*.safetensors
+*.ckpt
+*.pt
+*.pth
+*.bin
+
+# Python and local tooling
+__pycache__/
+*.py[cod]
+.venv/
+.env
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.omx/
+.codex/

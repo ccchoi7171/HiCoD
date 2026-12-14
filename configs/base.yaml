@@ -1,0 +1,7 @@
+model:
+  backbone: LTX-2.5
+  precision: bf16
+  revision: 69ecadd4932572caf956135d41cbcdbd697aa442
+  model_path: models/ltx-2.5-22b-dev-transformer-bf16.safetensors
+  video_vae_path: models/ltx-2.5-video-vae-bf16.safetensors
+  text_encoder_path: models/gemma4-12b-with-proj-ltx-2.5-bf16.safetensors
