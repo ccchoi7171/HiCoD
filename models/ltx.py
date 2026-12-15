@@ -25,6 +25,8 @@ from ltx_core.types import DenoiseMask, LatentState, SpatioTemporalScaleFactors,
 from ltx_trainer import model_loader
 from torch import Tensor, nn
 
+from models.dit import JointInput, enable_joint_attention, forward_with_memory
+
 if TYPE_CHECKING:
     from ltx_core.text_encoders.gemma import EmbeddingsProcessor, LTXGemmaTextEncoder
     from ltx_core.tiling import TilingConfig
@@ -191,6 +193,7 @@ class LTXVideo(nn.Module):
             builder = builder.lora((project_path(adapter.path),), adapter.strength, (adapter.sd_ops,))
 
         base = builder.build(device=self._target.device, dtype=self._target.dtype)
+        enable_joint_attention(base)
         if strategy is not None:
             # Reuse the pinned trainer's PEFT setup on the raw video module so
             # checkpoint keys match the trainer without loading a second backbone.
@@ -428,6 +431,8 @@ class LTXVideo(nn.Module):
         keyframes_mask: Tensor,
         context_mask: Tensor | None = None,
         timesteps: Tensor | TokenTimesteps | None = None,
+        joint: JointInput | None = None,
+        backend: str = "sdpa",
     ) -> Tensor:
         """Predict video velocity [B,N,C]. LTX applies timestep scaling and 3D RoPE internally."""
         batch, count, _ = tokens.shape
@@ -467,5 +472,8 @@ class LTXVideo(nn.Module):
             positions=positions.to(device=device, dtype=torch.float32),
             keyframes_mask=keyframes_mask.to(device),
         )
-        velocity, _ = self.load_transformer()(video=video, audio=None, perturbations=None)
+        net = self.load_transformer()
+        if joint is not None:
+            return forward_with_memory(net, video, joint, backend)
+        velocity, _ = net(video=video, audio=None, perturbations=None)
         return velocity

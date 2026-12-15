@@ -245,6 +245,49 @@ The denoising mask is 1 for generated tokens and 0 for observations.
 Both paths keep observed tokens at timestep zero and use a single full-canvas
 sequence with original positions and unrestricted self-attention.
 
+## Joint video DiT
+
+The baseline commands above are unchanged. The joint API processes one video
+window at a time. Build an `ObservationMemoryBank` from the independently
+encoded crop in a `CachedDataset` item. Boxes use half-open latent yxyx bounds.
+For Stage 1, pass a tuple of active frame indices as `layout`. For Stage 2,
+use `training.sampling.sample_stage2(bank.num_frames, rng)` with a seeded
+`random.Random`. Only the sampled training clip requests outer memory flanks.
+
+```python
+from models.dit import predict_joint
+from models.observation_memory import ObservationMemoryBank
+from training.joint import joint_loss, training_context, training_pair
+
+bank = ObservationMemoryBank(
+    item["observation"], item["rgb_frames"], item["fps"], tuple(item["gt"].shape[-2:]), item["box"]
+)
+context, mask = training_context(model, item["conditions"], drop_caption=drop_caption, empty_prompt=empty_prompt)
+window, target = training_pair(model, bank, item["gt"], layout, sigmas, noise)
+velocity = predict_joint(model, window, context, mask, prompt_sigma=prompt_sigma)
+loss = joint_loss(window, velocity, target)
+```
+
+Supply flow sigmas `[K]` and noise `[1,C,K,H,W]` in active input order.
+The prompt AdaLN needs one explicit video-level `prompt_sigma`. The caller
+chooses this value for both training and inference. Cache the full
+`model.encode_text("")` pair for dropout or caption-free prediction.
+Call `model.load_transformer(train_lora=True)` before training.
+
+For inference, pass the current canvas, active IDs, sigmas and optional
+`build_observation_memory` result to `models.dit.prepare_joint_input`.
+Use the full video's global active IDs for memory selection. Use the same
+`predict_joint` and pass its active-only velocity to
+`inference.joint.step_active(model, window, velocity, next_sigmas)`.
+The returned canvas preserves observations and input order.
+
+Active pairs use chronological ranks on the LTX time grid. Only L0 gets
+the one-frame cell. Memory edges use original seconds and canvas pixels.
+Each memory frame directly attends to its linked actives and its own tokens.
+The default `sdpa` backend normalizes all permitted keys together.
+Use `backend="reference"` only for small dense comparisons with memory.
+Empty windows of memory use the native LTX self-attention path.
+
 ## Conditioning references
 
 - The upstream `spatial_crop` example defines one rectangle in pixels.

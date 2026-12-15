@@ -151,6 +151,7 @@ class CachedDataset(Dataset[dict[str, Any]]):
             "id": sample_id,
             "gt": gt,
             "observation": observation,
+            "rgb_frames": metadata.get("frames"),
             "box": box,
             "fps": fps,
             "conditions": self._validate_conditions(conditions, sample_id),

@@ -59,19 +59,28 @@ def _group_bounds(bank: ObservationMemoryBank, ids: list[int], kernel: int) -> T
 
 def build_observation_memory(
     memory_bank: ObservationMemoryBank,
-    depth: int,
+    depth: int | None,
     global_active_indices: Iterable[int],
     window_active_indices: Iterable[int],
     device: torch.device | str,
+    *,
+    clip_radius: int | None = None,
 ) -> MemoryInput:
     """Compress on the bank device, then transfer only packed data to the target.
 
     Depth labels the layout. Its nominal stride 2**depth never overrides the
     supplied global indices, including after nonuniform active insertions.
     """
-    if type(depth) is not int or depth < 0:
+    if depth is None and clip_radius is None:
+        raise ValueError("Only sampled training clips can omit depth")
+    if depth is not None and (type(depth) is not int or depth < 0):
         raise ValueError("Depth must be a nonnegative integer")
-    refs = select_memory(global_active_indices, window_active_indices, num_frames=memory_bank.num_frames)
+    refs = select_memory(
+        global_active_indices,
+        window_active_indices,
+        num_frames=memory_bank.num_frames,
+        clip_radius=clip_radius,
+    )
     # Each owner is globally nearest. Shared midpoints have the same distance.
     distance = {j: abs(j - i) for i, frames in refs.items() for j in frames}
     indices = tuple(sorted(distance))
