@@ -27,6 +27,7 @@ from torch import Tensor, nn
 
 if TYPE_CHECKING:
     from ltx_core.text_encoders.gemma import EmbeddingsProcessor, LTXGemmaTextEncoder
+    from ltx_core.tiling import TilingConfig
     from ltx_pipelines.utils.model_paths import ModelPaths
     from ltx_trainer.timestep_samplers import TimestepSampler
     from ltx_trainer.training_strategies.flexible import FlexibleStrategyConfig
@@ -42,6 +43,39 @@ def project_path(value: str | Path) -> Path:
     if Path(value).is_absolute() or not path.is_relative_to(ROOT):
         raise ValueError(f"Use a path relative to the HiCoD root: {value}")
     return path
+
+
+def align_frames(video: torch.Tensor, temporal_scale: int, mode: str) -> tuple[torch.Tensor, int]:
+    """Align frames to the causal VAE rule F = 1 + k * temporal_scale."""
+    frames = video.shape[0]
+    if frames < 1:
+        raise ValueError("Input video has no frames")
+    remainder = (frames - 1) % temporal_scale
+    if remainder == 0:
+        return video, 0
+    if mode == "trim":
+        return video[: frames - remainder], -remainder
+    if mode == "pad":
+        count = temporal_scale - remainder
+        return torch.cat((video, video[-1:].expand(count, -1, -1, -1))), count
+    raise ValueError("frame_alignment must be 'trim' or 'pad'")
+
+
+def positions_from_bounds(
+    bounds: Tensor, scale_factors: SpatioTemporalScaleFactors, fps: float | Tensor
+) -> Tensor:
+    """Convert absolute latent bounds [B,3,N,2] to LTX seconds and canvas pixels."""
+    rates = torch.as_tensor(fps, dtype=torch.float64)
+    if rates.numel() not in (1, bounds.shape[0]) or not torch.all(torch.isfinite(rates) & (rates > 0)):
+        raise ValueError("Expected one positive finite FPS value or one per video")
+    coords = get_pixel_coords(bounds, scale_factors, causal_fix=True).float()
+    # Match flexible.conditioning.positions_for on both CPU and CUDA.
+    rates = rates.reshape(-1, 1, 1).to(bounds.device)
+    if bounds.is_cuda:
+        coords[:, 0] *= rates.reciprocal().float()
+    else:
+        coords[:, 0] /= rates.float()
+    return coords
 
 
 def adapter_weights(net: nn.Module) -> dict[str, Tensor]:
@@ -190,7 +224,7 @@ class LTXVideo(nn.Module):
         cleanup_accelerator_memory(self._target.device)
 
     @torch.no_grad()
-    def encode_video(self, video: Tensor) -> Tensor:
+    def encode_video(self, video: Tensor, *, tiling_config: TilingConfig | None = None) -> Tensor:
         """Normalized RGB [B,3,F,H,W] in [-1,1] to [B,C,T,h,w]."""
         t, h, w = self.scale_factors
         if video.ndim != 5 or video.shape[1] != 3 or not video.is_floating_point():
@@ -201,6 +235,9 @@ class LTXVideo(nn.Module):
             self._encoder = model_loader.load_video_vae_encoder(
                 self.vae_path, self._target.device, self._target.dtype
             ).requires_grad_(False)
+        if tiling_config is not None:
+            # The official tiled path moves each tile to the encoder device separately.
+            return self._encoder.eval().tiled_encode(video, tiling_config=tiling_config)
         return self._encoder.eval()(video.to(self._target))
 
     @torch.no_grad()
@@ -361,9 +398,6 @@ class LTXVideo(nn.Module):
         fps is scalar or per video [B]. frame_ids are original latent indices [T] or [B,T].
         """
         shape = VideoLatentShape.from_torch_shape(latent.shape)
-        rates = torch.as_tensor(fps, dtype=torch.float64)
-        if rates.numel() not in (1, shape.batch) or not torch.all(torch.isfinite(rates) & (rates > 0)):
-            raise ValueError("Expected one positive finite FPS value or one per video")
         bounds = self.patchifier.get_patch_grid_bounds(shape, latent.device)
         if frame_ids is not None:
             if frame_ids.shape not in ((shape.frames,), (shape.batch, shape.frames)):
@@ -376,14 +410,7 @@ class LTXVideo(nn.Module):
             temporal = bounds[:, 0].view(shape.batch, shape.frames, -1, 2)
             temporal.copy_(torch.stack((ids, ids + 1), -1).unsqueeze(-2))
         keyframes = (bounds[:, 0, :, :1] == 0).float()
-        coords = get_pixel_coords(bounds, self.scale_factors, causal_fix=True).float()
-        # Match flexible.conditioning.positions_for on both CPU and CUDA.
-        rates = rates.reshape(-1, 1, 1).to(latent.device)
-        if latent.is_cuda:
-            coords[:, 0] *= rates.reciprocal().float()
-        else:
-            coords[:, 0] /= rates.float()
-        return coords, keyframes
+        return positions_from_bounds(bounds, self.scale_factors, fps), keyframes
 
     def sigmas(self, steps: int, latent: Tensor) -> Tensor:
         """Use the official token-count shift on an unpatchified latent."""

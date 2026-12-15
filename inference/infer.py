@@ -20,6 +20,7 @@ from ltx_pipelines.utils.helpers import post_process_latent, timesteps_from_mask
 from ltx_trainer.media_utils import read_video, save_video
 
 from models.ltx import LTXVideo, project_path
+from models.ltx import align_frames as _align_frames
 
 
 def _resolve_position(
@@ -53,22 +54,6 @@ def _resolve_position(
     if x < 0 or y < 0 or x + obs_w > canvas_w or y + obs_h > canvas_h:
         raise ValueError("Observation position lies outside the target canvas")
     return x, y
-
-
-def _align_frames(video: torch.Tensor, temporal_scale: int, mode: str) -> tuple[torch.Tensor, int]:
-    """Align frames to the causal VAE rule F = 1 + k * temporal_scale."""
-    frames = video.shape[0]
-    if frames < 1:
-        raise ValueError("Input video has no frames")
-    remainder = (frames - 1) % temporal_scale
-    if remainder == 0:
-        return video, 0
-    if mode == "trim":
-        return video[: frames - remainder], -remainder
-    if mode == "pad":
-        count = temporal_scale - remainder
-        return torch.cat((video, video[-1:].expand(count, -1, -1, -1))), count
-    raise ValueError("frame_alignment must be 'trim' or 'pad'")
 
 
 def _validate_spatial_alignment(

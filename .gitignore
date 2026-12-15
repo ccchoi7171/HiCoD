@@ -1,6 +1,9 @@
 # Local data and generated artifacts
 /models/*
 !/models/*.py
+!/models/observation_memory/
+/models/observation_memory/*
+!/models/observation_memory/*.py
 /dataset/*
 /cache/*
 /inputs/*
