@@ -1,4 +1,4 @@
-"""Basic LTX-2.5 video outpainting inference."""
+"""Baseline and hierarchical LTX-2.5 video outpainting inference."""
 
 from __future__ import annotations
 
@@ -15,12 +15,15 @@ from ltx_core.components.diffusion_steps import EulerDiffusionStep
 from ltx_core.components.guiders import MultiModalGuider, MultiModalGuiderParams
 from ltx_core.components.noisers import GaussianNoiser
 from ltx_core.devices import cleanup_accelerator_memory
+from ltx_core.tiling import DimensionSizeConfig, TileSizeConfig
 from ltx_core.utils import to_denoised
 from ltx_pipelines.utils.helpers import post_process_latent, timesteps_from_mask
 from ltx_trainer.media_utils import read_video, save_video
 
+from inference.joint import JointConfig, denoise_joint
 from models.ltx import LTXVideo, project_path
 from models.ltx import align_frames as _align_frames
+from models.observation_memory import ObservationMemoryBank
 
 
 def _resolve_position(
@@ -72,11 +75,71 @@ def _validate_spatial_alignment(
         raise ValueError(f"Values must align to the VAE spatial grid: {', '.join(invalid)}")
 
 
+def _denoise_baseline(
+    model: LTXVideo,
+    observation_latent: torch.Tensor,
+    latent_box: tuple[int, int, int, int],
+    canvas_size: tuple[int, int],
+    fps: float,
+    contexts: torch.Tensor,
+    masks: torch.Tensor,
+    guider: MultiModalGuider,
+    generator: torch.Generator,
+    steps: int,
+) -> torch.Tensor:
+    state = model.spatial_state([observation_latent], [latent_box], canvas_size=canvas_size, fps=fps)
+    state = GaussianNoiser(generator)(state)
+    observed = state.denoise_mask.tensor == 0
+    max_observed_drift = (state.latent - state.clean_latent).abs().masked_fill(~observed, 0).amax()
+    latent_shape = torch.Size((1, observation_latent.shape[0], observation_latent.shape[1], *canvas_size))
+    sigmas = model.sigmas(steps, model.unpatchify(state.latent, latent_shape))
+    stepper = EulerDiffusionStep()
+
+    for step_index, sigma in enumerate(sigmas[:-1]):
+        timesteps = timesteps_from_mask(state.denoise_mask.tensor, sigma)
+        predictions = []
+        for context, mask in zip(contexts.split(1), masks.split(1), strict=True):
+            velocity = model(
+                state.latent,
+                context=context,
+                context_mask=mask,
+                sigma=sigma,
+                timesteps=timesteps,
+                positions=state.positions,
+                keyframes_mask=state.keyframes_mask,
+            )
+            if not torch.isfinite(velocity).all():
+                raise FloatingPointError(f"Non-finite velocity at denoising step {step_index}")
+            predictions.append(to_denoised(state.latent, velocity, timesteps))
+        denoised = guider.calculate(
+            predictions[0],
+            predictions[1] if len(predictions) > 1 else 0.0,
+            0.0,
+            0.0,
+            state.denoise_mask.tensor,
+        )
+        denoised = post_process_latent(denoised, state.denoise_mask.tensor, state.clean_latent)
+        state = replace(state, latent=stepper.step(state.latent, denoised, sigmas, step_index))
+        drift = (state.latent - state.clean_latent).abs().masked_fill(~observed, 0).amax()
+        max_observed_drift = torch.maximum(max_observed_drift, drift)
+        print(f"Euler step {step_index + 1}/{steps}", flush=True)
+
+    observed_drift = max_observed_drift.item()
+    if observed_drift != 0:
+        raise RuntimeError(f"Observed latent changed during denoising; max drift={observed_drift}")
+
+    return model.unpatchify(state.latent, latent_shape)
+
+
 @torch.inference_mode()
 def run(
     config: dict[str, Any], *, input_path: Path, checkpoint: Path | None, output_path: Path
 ) -> dict[str, Any]:
     started = time.perf_counter()
+    pipeline = config.get("pipeline", "baseline")
+    if pipeline not in ("baseline", "hierarchical"):
+        raise ValueError("pipeline must be baseline or hierarchical")
+    joint = JointConfig(**config["hierarchical"]) if pipeline == "hierarchical" else None
     device = torch.device(config.get("device", "cuda"))
     if device.type == "cuda" and not torch.cuda.is_available():
         raise RuntimeError("CUDA was requested but is unavailable")
@@ -134,7 +197,13 @@ def run(
 
     # The observation is encoded on its own RGB crop. No GT canvas is constructed.
     observation_rgb = observation.permute(1, 0, 2, 3).unsqueeze(0).mul(2).sub(1)
-    observation_latent = model.encode_video(observation_rgb)[0]
+    # Use one causal VAE timeline with LTX's overlapping temporal tiles, independent of DiT windows.
+    # The pinned 2.5 diffusion decoder requires at least 40 RGB frames of temporal overlap.
+    temporal = DimensionSizeConfig(tile_size=128, overlap=40)
+    tiling = TileSizeConfig(frames=temporal) if joint and len(observation) > temporal.tile_size else None
+    observation_latent = model.encode_video(observation_rgb, tiling_config=tiling)[0]
+    if not torch.isfinite(observation_latent).all():
+        raise FloatingPointError("VAE encoder produced non-finite observation latents")
     del observation_rgb
     print(f"Encoded {source_frames} frames to observation {tuple(observation_latent.shape)}", flush=True)
     guider = MultiModalGuider(MultiModalGuiderParams(cfg_scale=float(config["guidance_scale"])))
@@ -146,55 +215,34 @@ def run(
     print("Encoded text and released auxiliary weights", flush=True)
 
     canvas_size = (canvas[0] // scale.height, canvas[1] // scale.width)
-    state = model.spatial_state([observation_latent], [latent_box], canvas_size=canvas_size, fps=fps)
-    state = GaussianNoiser(generator)(state)
-    observed = state.denoise_mask.tensor == 0
-    max_observed_drift = (state.latent - state.clean_latent).abs().masked_fill(~observed, 0).amax()
     root = project_path(".")
     checkpoint_value = None if checkpoint is None else checkpoint.relative_to(root)
     model.load_transformer(adapter_path=checkpoint_value)
-    steps = int(config["denoising_steps"])
-    latent_shape = torch.Size((1, observation_latent.shape[0], observation_latent.shape[1], *canvas_size))
-    sigmas = model.sigmas(steps, model.unpatchify(state.latent, latent_shape))
-    stepper = EulerDiffusionStep()
-
-    for step_index, sigma in enumerate(sigmas[:-1]):
-        timesteps = timesteps_from_mask(state.denoise_mask.tensor, sigma)
-        predictions = []
-        for context, mask in zip(contexts.split(1), masks.split(1), strict=True):
-            velocity = model(
-                state.latent,
-                context=context,
-                context_mask=mask,
-                sigma=sigma,
-                timesteps=timesteps,
-                positions=state.positions,
-                keyframes_mask=state.keyframes_mask,
-            )
-            if not torch.isfinite(velocity).all():
-                raise FloatingPointError(f"Non-finite velocity at denoising step {step_index}")
-            predictions.append(to_denoised(state.latent, velocity, timesteps))
-        denoised = guider.calculate(
-            predictions[0],
-            predictions[1] if len(predictions) > 1 else 0.0,
-            0.0,
-            0.0,
-            state.denoise_mask.tensor,
+    counts: dict[str, int] = {}
+    if joint is None:
+        steps = int(config["denoising_steps"])
+        generated_latent = _denoise_baseline(
+            model, observation_latent, latent_box, canvas_size, fps, contexts, masks, guider, generator, steps
         )
-        denoised = post_process_latent(denoised, state.denoise_mask.tensor, state.clean_latent)
-        state = replace(state, latent=stepper.step(state.latent, denoised, sigmas, step_index))
-        drift = (state.latent - state.clean_latent).abs().masked_fill(~observed, 0).amax()
-        max_observed_drift = torch.maximum(max_observed_drift, drift)
-        print(f"Euler step {step_index + 1}/{steps}", flush=True)
-
-    observed_drift = max_observed_drift.item()
-    if observed_drift != 0:
-        raise RuntimeError(f"Observed latent changed during denoising; max drift={observed_drift}")
-
-    generated_latent = model.unpatchify(state.latent, latent_shape)
+    else:
+        bank = ObservationMemoryBank(
+            observation_latent,
+            min(source_frames, len(observation)),
+            fps,
+            canvas_size,
+            latent_box,
+            scale_factors=scale,
+            storage_device=device,
+        )
+        steps = joint.denoising_steps
+        generated_latent = denoise_joint(model, bank, contexts, masks, guider, generator, joint, stats=counts)
+    y1, x1, y2, x2 = latent_box
+    observed_drift = (generated_latent[0, :, :, y1:y2, x1:x2] - observation_latent).abs().amax().item()
     model.transformer = None
     cleanup_accelerator_memory(device)
-    decoded = model.decode_video(generated_latent, generator=generator)[0].float().cpu()
+    decoded = model.decode_video(generated_latent, generator=generator, tiling_config=tiling)[0].float().cpu()
+    if decoded.shape != (3, len(observation), *canvas):
+        raise RuntimeError(f"Unexpected decoded video shape {tuple(decoded.shape)}")
     if not torch.isfinite(decoded).all():
         raise FloatingPointError("VAE decoder produced non-finite pixels")
     result = decoded.add(1).div(2).clamp(0, 1)
@@ -235,6 +283,8 @@ def run(
         "denoising_steps": steps,
         "guidance_scale": float(config["guidance_scale"]),
         "max_observed_latent_drift": observed_drift,
+        **counts,
+        "pipeline": pipeline,
         "elapsed_seconds": elapsed,
         "peak_memory_gib": peak_gib,
         "effective_config": effective_config,
@@ -247,6 +297,7 @@ def run(
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="configs/inference.yaml")
+    parser.add_argument("--pipeline", choices=("baseline", "hierarchical"))
     for key in ("input", "checkpoint", "output", "prompt", "negative-prompt", "device", "outpaint-direction"):
         parser.add_argument("--" + key)
     for key in ("frames", "fps", "canvas-width", "canvas-height", "seed", "denoising-steps"):
@@ -257,6 +308,8 @@ def main() -> None:
     parser.add_argument("--precision", choices=("bf16", "fp32"))
     args = vars(parser.parse_args())
     config = yaml.safe_load(project_path(args.pop("config")).read_text())
+    if (args["pipeline"] or config.get("pipeline")) == "hierarchical" and args["denoising_steps"] is not None:
+        config["hierarchical"]["denoising_steps"] = args.pop("denoising_steps")
     config.update({key: value for key, value in args.items() if value is not None})
     if not config.get("input"):
         parser.error("Set input in the config or pass --input with a project-relative video path")

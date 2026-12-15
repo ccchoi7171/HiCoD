@@ -122,11 +122,40 @@ A positive frame count selects a prefix. The causal VAE requires 1 + 8k frames.
 The default `pad` mode repeats the last frame only as needed and removes the
 padding after decoding. The `trim` option drops the unaligned tail.
 The YAML file next to the MP4 records the frame adjustment and run settings.
-The memory limit depends on the entire spatiotemporal grid.
+The default `baseline` processes the entire spatiotemporal grid in each forward pass.
 
 The sampler restores clean observed tokens at each step. VAE decoding can
 still change pixels. Enable `composite_observation_rgb` to paste the observed
 RGB frames after decoding and before lossy MP4 encoding. Output is video-only.
+
+### Hierarchical inference
+
+```bash
+python -m inference.infer --config configs/inference.yaml --pipeline hierarchical \
+    --input inputs/sample.mp4 --output outputs/hicod.mp4
+```
+
+This uses the same RGB input, optional LoRA checkpoint, prompt and CFG options.
+An empty prompt uses the text encoder's empty-string embedding. Configure
+`hierarchical` in the same YAML. Keep `max_active_frames` equal to
+`window_size` (16 by default). The stride is the window size minus
+`window_overlap` (4). Pairwise blending allows overlap from zero to half
+the window size.
+
+Starting at the smallest depth D that fits one window, the sampler halves
+the temporal stride every S steps (`insertion_interval`, default 8). Each
+new frame starts from Gaussian noise outside the observation. Its sigma
+decreases linearly to zero at global step D × S + T. The hierarchical
+`denoising_steps` sets T (default 30). The CLI override `--denoising-steps`
+applies to the selected pipeline. The provisional `prompt_sigma` (0.5)
+only controls text AdaLN.
+
+All windows read the same state. Their velocities are blended linearly in
+FP32 before one Euler update per active frame. The DiT runs in BF16 by
+default. For clips longer than 128 aligned frames, the LTX VAE uses
+overlapping temporal tiles on the full video timeline. Global latent state
+and RGB buffers still grow with clip length. The output YAML reports global
+steps, window predictions and DiT forward calls including CFG separately.
 
 ## Video model
 

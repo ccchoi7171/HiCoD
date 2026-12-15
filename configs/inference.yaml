@@ -20,9 +20,21 @@ negative_prompt: blurry, distorted, inconsistent motion, low quality
 fps: 24
 frames: null
 frame_alignment: pad
-denoising_steps: 8
+denoising_steps: 8  # Baseline only
 guidance_scale: 3.0
 seed: 1729
 
 # Restores the exact input RGB values after latent decoding when enabled.
 composite_observation_rgb: true
+
+# Keep the existing baseline. Select hierarchical here or with --pipeline.
+pipeline: baseline
+hierarchical:
+  max_active_frames: 16
+  window_size: 16
+  window_overlap: 4
+  insertion_interval: 8
+  denoising_steps: 30  # T at depth zero
+  noise_schedule: linear
+  blending: linear_velocity
+  prompt_sigma: 0.5  # Provisional, for the text AdaLN only

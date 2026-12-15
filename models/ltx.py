@@ -244,8 +244,10 @@ class LTXVideo(nn.Module):
         return self._encoder.eval()(video.to(self._target))
 
     @torch.no_grad()
-    def decode_video(self, latent: Tensor, *, generator: torch.Generator | None = None) -> Tensor:
-        """Decode [B,C,T,h,w] to floating RGB [B,3,F,H,W] in VAE units."""
+    def decode_video(
+        self, latent: Tensor, *, generator: torch.Generator | None = None, tiling_config: TilingConfig | None = None
+    ) -> Tensor:
+        """Decode [B,C,T,h,w] to [B,3,F,H,W] in VAE units. Offload tiled output to CPU."""
         if self._decoder is None:
             decoder = model_loader.load_video_vae_decoder(
                 self.vae_path, self._target.device, self._target.dtype
@@ -253,6 +255,9 @@ class LTXVideo(nn.Module):
             if not isinstance(decoder, nn.Module):
                 raise TypeError("Expected an LTX video decoder module")
             self._decoder = decoder.requires_grad_(False)
+        if tiling_config is not None:
+            chunks = self._decoder.eval().tiled_decode(latent.to(self._target), tiling_config, generator=generator)
+            return torch.cat([chunk.cpu() for chunk in chunks], dim=2)
         return self._decoder.eval()(latent.to(self._target), generator=generator)
 
     @torch.no_grad()
