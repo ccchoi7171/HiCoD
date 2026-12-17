@@ -46,20 +46,64 @@ modifying their source.
 
 ## Training
 
-Each sample must have the same filename stem in all four cache directories.
-The loader reads existing files directly and keeps observation tensors in a list.
+Choose `dataset: 121f` or `dataset: longvideos` in [train.yaml](configs/train.yaml).
+The loader requires exactly matching IDs for the three project-relative paths
+below. Both splits use 768×768 RGB at 24 fps. The first has 121 frames per
+video and the second accepts variable durations.
 
-| Path under `cache/` | Contents |
+| Path | Contents |
 | --- | --- |
-| `latents/<id>.pt` | GT `latents` [C,T,H,W], `num_frames`, `height`, `width`, `fps` |
-| `observations/<id>.pt` | Same fields for an independently encoded RGB crop |
-| `conditions/<id>.pt` | Pre-connector video and audio prompt features plus binary prompt attention mask |
-| `mask_metadata/<id>.json` | Matching ID, exclusive xyxy pixel and latent boxes, canvas size, crop shape and FPS |
+| `dataset/<split>/<id>.mp4` | RGB source with the same framing and time origin as the GT |
+| `cache/<split>/latents/<id>.pt` | GT `latents` [128,T,24,24], `num_frames`, `height`, `width`, `fps` |
+| `cache/<split>/conditions/<id>.pt` | Pre-connector video and audio prompt features plus binary prompt attention mask |
 
-Both prompt streams are used by the packed LTX connectors. Only the video
-context and processed text mask reach the DiT. The loader converts
-`bbox_latent` from `[x1,y1,x2,y2]` to the internal `(y1,x1,y2,x2)` convention.
-Use a common GT grid and text length within a batch.
+The training canvas side is set by `spatial_mask.canvas_size` in pixels.
+The LTX Video VAE downsamples each spatial axis by 32. At 768×768 the
+121-frame target is `[128,16,24,24]`, with 576 tokens per latent frame
+and 9,216 active tokens for the complete clip. The loader checks the RGB
+size, GT tensor and latent metadata against this grid. Use GT encoded
+from the matching RGB source. Incompatible spatial caches are rejected.
+
+The `spatial_mask` settings in [train.yaml](configs/train.yaml) apply to
+both stages. Directions describe the generated sides of the canvas.
+
+| Generated sides | Probability per type | Symmetric draws |
+| --- | ---: | ---: |
+| Left, Right, Top, Bottom | 10% | — |
+| Top-Left, Top-Right, Bottom-Left, Bottom-Right | 5% | — |
+| Left-Right, Top-Bottom | 15% | 50% |
+| All Directions | 10% | 75% |
+
+Each training visit samples the mask type, then a uniform generated area
+target. The ten single and two-sided types use 30–75% with at least 32 px
+per selected side. All Directions uses 50–75% with at least 64 px on
+each of the four sides. The sampler chooses the nearest feasible area
+on the 24×24 grid, keeping the actual ratio within the type's range.
+A single observed rectangle spans all active and memory frames.
+
+Opposing margins in symmetric draws differ by
+at most one cell per axis. Asymmetric draws independently target 30–70% of
+each paired axis's total extension for its left or top margin. Both shares
+remain in range and at least one paired axis differs by more than one cell.
+At equal area, paired sides minimize the summed absolute split errors.
+The sampler breaks ties randomly. The boolean `generation_mask` is true
+outside the observation box, with shape [24,24] per sample.
+
+The training sampler keys each mask by seed, split, epoch, sample ID and
+global draw position so that worker prefetch and distributed padding preserve
+replay on resume. Direct dataset reads advance a local counter.
+The loader converts exclusive xyxy boxes to internal yxyx bounds. Workers
+return only the observed RGB crop alongside the cached targets and text.
+The main process reuses the frozen VAE to encode each crop independently.
+Observation latents and mask metadata stay in memory.
+
+The baseline samples up to `long_window` latent frames per long video
+(default 16). In a mixed-length batch the shortest valid clip sets the length.
+A partial final group is excluded. The loader seeks to the causal history
+(up to 27 preceding latent intervals for the pinned encoder) and drops those
+outputs after encoding. The original latent IDs determine position bounds
+and the L0 flag. Memory-mapped long GT records require PyTorch's zip format.
+Use a common text length within a batch.
 
 ```bash
 python -m training.train --config configs/train.yaml
@@ -88,8 +132,12 @@ python -m training.train --config configs/train.yaml \
     --resume outputs/checkpoints/adapter.safetensors --steps 10 --validate-every 10
 ```
 
-Set `validation_cache` to a separate cache for held-out validation. When it is
-null the optional validation pass uses a training batch for a diagnostic only.
+Set `validation_root` to a project-relative directory containing the same
+`dataset/` and `cache/` layout for held-out validation. When null, validation
+uses a training batch for diagnostics. Validation always uses epoch -1 for
+its fixed masks and temporal windows. Resume requires the same split, IDs,
+mask settings, window, seed, batch size, accumulation and process count. Checkpoints from
+the old fixed-observation loader have a different data specification.
 
 ## Inference
 
@@ -240,7 +288,7 @@ Supply one independently encoded RGB crop latent `[C,T,h,w]` and one
 observed box per sample, in batch order. Boxes are half-open
 `(y1, x1, y2, x2)` integer coordinates on the full **latent** grid.
 Each box spans all supplied frames. [CachedDataset](training/data.py)
-maps cache metadata to these arguments.
+generates the boxes and [encode_observations](training/data.py) supplies the crop latents.
 
 ```python
 sample = model.spatial_training_sample(
@@ -277,19 +325,24 @@ sequence with original positions and unrestricted self-attention.
 ## Joint video DiT
 
 The baseline commands above are unchanged. The joint API processes one video
-window at a time. Build an `ObservationMemoryBank` from the independently
-encoded crop in a `CachedDataset` item. Boxes use half-open latent yxyx bounds.
-For Stage 1, pass a tuple of active frame indices as `layout`. For Stage 2,
-use `training.sampling.sample_stage2(bank.num_frames, rng)` with a seeded
-`random.Random`. Only the sampled training clip requests outer memory flanks.
+window at a time. For Stage 1, use a `121f` item and a tuple of active
+indices as `layout`. For Stage 2, supply a `Stage2Layout` sampled for the
+video's complete valid latent groups. The joint bank uses original indices
+starting at L0. The loader reads the prefix through the right memory flank
+and encodes it in bounded chunks with causal overlap. This prefix can be
+longer than a baseline window. Use one item per joint input.
 
 ```python
 from models.dit import predict_joint
 from models.observation_memory import ObservationMemoryBank
+from training.data import collate_samples, encode_observations
 from training.joint import joint_loss, training_context, training_pair
+from training.sampling import Stage2Layout
 
+item = dataset.load_clip(epoch, index, layout=layout if isinstance(layout, Stage2Layout) else None)
+crop = encode_observations(model, collate_samples([item]))[0]
 bank = ObservationMemoryBank(
-    item["observation"], item["rgb_frames"], item["fps"], tuple(item["gt"].shape[-2:]), item["box"]
+    crop, item["rgb_frames"], item["fps"], tuple(item["gt"].shape[-2:]), item["box"], storage_device=crop.device
 )
 context, mask = training_context(model, item["conditions"], drop_caption=drop_caption, empty_prompt=empty_prompt)
 window, target = training_pair(model, bank, item["gt"], layout, sigmas, noise)

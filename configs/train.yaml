@@ -1,8 +1,30 @@
 base_config: configs/base.yaml
-cache: cache
+dataset: 121f  # 121f or longvideos
+long_window: 16  # Maximum latent frames per longvideos baseline clip
 device: cuda
 precision: bf16
 seed: 1729
+
+spatial_mask:
+  canvas_size: 768  # Square RGB side in pixels for both training splits
+  probabilities:
+    Left: 0.10
+    Right: 0.10
+    Top: 0.10
+    Bottom: 0.10
+    Top-Left: 0.05
+    Top-Right: 0.05
+    Bottom-Left: 0.05
+    Bottom-Right: 0.05
+    Left-Right: 0.15
+    Top-Bottom: 0.15
+    All Directions: 0.10
+  generation_ratio: [0.30, 0.75]
+  all_directions:
+    generation_ratio: [0.50, 0.75]
+    min_margin_px: 64
+  symmetry_probability: {opposite: 0.50, all: 0.75}
+  asymmetric_split: [0.30, 0.70]
 
 # Optimizer steps, including steps already completed when resuming.
 steps: 5
@@ -18,6 +40,6 @@ save_every: 5
 resume: null
 log: outputs/train.jsonl
 
-# Optional fixed-batch flow loss. Use a separate matched cache for held-out validation.
-validation_cache: null
+# Project-relative root containing held-out dataset/ and cache/ for fixed-batch validation.
+validation_root: null
 validate_every: 0
