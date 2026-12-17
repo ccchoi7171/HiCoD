@@ -1,8 +1,7 @@
-"""Single-device video LoRA training with dynamically encoded observations."""
+"""Baseline single-device video LoRA training with dynamically encoded observations."""
 
 from __future__ import annotations
 
-import argparse
 import json
 import time
 from collections.abc import Iterator
@@ -11,7 +10,6 @@ from typing import Any
 from uuid import uuid4
 
 import torch
-import yaml
 from ltx_trainer.timestep_samplers import SAMPLERS, TimestepSampler
 from ltx_trainer.training_strategies.flexible.conditioning import compute_modality_loss
 from safetensors import safe_open
@@ -19,7 +17,8 @@ from safetensors.torch import save_file
 from torch.utils.data import DataLoader, DistributedSampler
 
 from models.ltx import LTXVideo, adapter_weights, project_path
-from training.data import CachedDataset, collate_samples, encode_observations
+from training.data import CachedDataset, collate_samples
+from training.observation import encode_observations
 
 
 def batches(dataset: CachedDataset, cfg: dict, consumed: int) -> Iterator[dict]:
@@ -59,10 +58,7 @@ def batches(dataset: CachedDataset, cfg: dict, consumed: int) -> Iterator[dict]:
 def batch_loss(model: LTXVideo, batch: dict, sampler: TimestepSampler) -> torch.Tensor:
     """Baseline flow loss. The spatial strategy supplies one sigma per video and zero on observations."""
     context, mask = model.connect_text(batch["conditions"])
-    # Lazy construction of the frozen VAE must not shift the resumed diffusion RNG.
-    device = context.device
-    with torch.random.fork_rng(devices=[device] if device.type == "cuda" else [], enabled=model._encoder is None):
-        observations = encode_observations(model, batch)
+    observations = encode_observations(model, batch)
     gt = batch["gt"].to(context, non_blocking=True)
     sample = model.spatial_training_sample(
         gt,
@@ -268,20 +264,3 @@ def train(cfg: dict[str, Any]) -> None:
         if step % cfg["save_every"] == 0 or step == steps:
             save_checkpoint(checkpoint, model, optimizer, step, device, data_spec)
             record(event="checkpoint", step=step, path=cfg["checkpoint"], elapsed=time.perf_counter() - started)
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", default="configs/train.yaml")
-    for key in ("resume", "checkpoint", "device", "log", "validation-root"):
-        parser.add_argument("--" + key)
-    parser.add_argument("--dataset", choices=("121f", "longvideos"))
-    parser.add_argument("--long-window", type=int)
-    parser.add_argument("--precision", choices=("bf16", "fp32"))
-    parser.add_argument("--learning-rate", type=float)
-    for key in ("steps", "batch-size", "gradient-accumulation-steps", "validate-every", "save-every", "seed"):
-        parser.add_argument("--" + key, type=int)
-    args = vars(parser.parse_args())
-    config = yaml.safe_load(project_path(args.pop("config")).read_text())
-    config.update({key: value for key, value in args.items() if value is not None})
-    train(config)

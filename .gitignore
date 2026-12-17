@@ -1,9 +1,5 @@
 # Local data and generated artifacts
-/models/*
-!/models/*.py
-!/models/observation_memory/
-/models/observation_memory/*
-!/models/observation_memory/*.py
+/models/Qwen3-Omni-30B-A3B-Thinking/
 /dataset/**
 !/dataset/121f/
 !/dataset/longvideos/
@@ -16,7 +12,8 @@
 !/cache/*/*/.gitkeep
 /inputs/*
 /outputs/*
-!/*/.gitkeep
+!/inputs/.gitkeep
+!/outputs/.gitkeep
 checkpoints/
 *.safetensors
 *.ckpt

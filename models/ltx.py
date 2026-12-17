@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from functools import cached_property
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -21,11 +21,14 @@ from ltx_core.model.transformer import (
     Modality,
     TokenTimesteps,
 )
-from ltx_core.types import DenoiseMask, LatentState, SpatioTemporalScaleFactors, VideoLatentShape
+from ltx_core.types import (
+    DenoiseMask,
+    LatentState,
+    SpatioTemporalScaleFactors,
+    VideoLatentShape,
+)
 from ltx_trainer import model_loader
 from torch import Tensor, nn
-
-from models.dit import JointInput, enable_joint_attention, forward_with_memory
 
 if TYPE_CHECKING:
     from ltx_core.text_encoders.gemma import EmbeddingsProcessor, LTXGemmaTextEncoder
@@ -33,7 +36,10 @@ if TYPE_CHECKING:
     from ltx_pipelines.utils.model_paths import ModelPaths
     from ltx_trainer.timestep_samplers import TimestepSampler
     from ltx_trainer.training_strategies.flexible import FlexibleStrategyConfig
-    from ltx_trainer.training_strategies.flexible.conditioning import ModalityProcessingResult
+    from ltx_trainer.training_strategies.flexible.conditioning import (
+        ModalityProcessingResult,
+    )
+
 
 ROOT = Path(__file__).resolve().parents[1]
 LatentBox = tuple[int, int, int, int]  # Half-open (y1, x1, y2, x2) on the full latent grid.
@@ -63,9 +69,7 @@ def align_frames(video: torch.Tensor, temporal_scale: int, mode: str) -> tuple[t
     raise ValueError("frame_alignment must be 'trim' or 'pad'")
 
 
-def positions_from_bounds(
-    bounds: Tensor, scale_factors: SpatioTemporalScaleFactors, fps: float | Tensor
-) -> Tensor:
+def positions_from_bounds(bounds: Tensor, scale_factors: SpatioTemporalScaleFactors, fps: float | Tensor) -> Tensor:
     """Convert absolute latent bounds [B,3,N,2] to LTX seconds and canvas pixels."""
     rates = torch.as_tensor(fps, dtype=torch.float64)
     if rates.numel() not in (1, bounds.shape[0]) or not torch.all(torch.isfinite(rates) & (rates > 0)):
@@ -119,6 +123,10 @@ class LTXVideo(nn.Module):
         self._decoder: nn.Module | None = None
         self._gemma: LTXGemmaTextEncoder | None = None
         self._processor: EmbeddingsProcessor | None = None
+
+    @property
+    def device(self) -> torch.device:
+        return self._target.device
 
     @cached_property
     def scale_factors(self) -> SpatioTemporalScaleFactors:
@@ -193,7 +201,6 @@ class LTXVideo(nn.Module):
             builder = builder.lora((project_path(adapter.path),), adapter.strength, (adapter.sd_ops,))
 
         base = builder.build(device=self._target.device, dtype=self._target.dtype)
-        enable_joint_attention(base)
         if strategy is not None:
             # Reuse the pinned trainer's PEFT setup on the raw video module so
             # checkpoint keys match the trainer without loading a second backbone.
@@ -209,9 +216,7 @@ class LTXVideo(nn.Module):
                     raise ValueError("LoRA keys do not match the video Transformer")
                 state = {k.removeprefix("diffusion_model."): v for k, v in weights.items()}
                 set_peft_model_state_dict(base, state)
-                if not all(
-                    torch.equal(v.cpu(), weights[k]) for k, v in adapter_weights(self.transformer).items()
-                ):
+                if not all(torch.equal(v.cpu(), weights[k]) for k, v in adapter_weights(self.transformer).items()):
                     raise ValueError("Failed to restore LoRA weights exactly")
                 if not train_lora:
                     self.transformer.requires_grad_(False)
@@ -219,6 +224,11 @@ class LTXVideo(nn.Module):
             self.transformer = base
         self.transformer.train(self.training)
         return self.transformer
+
+    def release_transformer(self) -> None:
+        """Make room for the VAE decoder after the last prediction."""
+        self.transformer = None
+        cleanup_accelerator_memory(self.device)
 
     def release_auxiliaries(self) -> None:
         """Drop frozen VAE and Gemma components without disturbing the Transformer."""
@@ -235,9 +245,11 @@ class LTXVideo(nn.Module):
         if (video.size(2) - 1) % t or video.size(3) % h or video.size(4) % w:
             raise ValueError(f"Video requires 1 + k*{t} frames and spatial multiples of {h}x{w}")
         if self._encoder is None:
-            self._encoder = model_loader.load_video_vae_encoder(
-                self.vae_path, self._target.device, self._target.dtype
-            ).requires_grad_(False)
+            # Creating the frozen encoder must not advance the training noise RNG.
+            with torch.random.fork_rng(devices=[self.device] if self.device.type == "cuda" else []):
+                self._encoder = model_loader.load_video_vae_encoder(
+                    self.vae_path, self.device, self._target.dtype
+                ).requires_grad_(False)
         if tiling_config is not None:
             # The official tiled path moves each tile to the encoder device separately.
             return self._encoder.eval().tiled_encode(video, tiling_config=tiling_config)
@@ -249,9 +261,7 @@ class LTXVideo(nn.Module):
     ) -> Tensor:
         """Decode [B,C,T,h,w] to [B,3,F,H,W] in VAE units. Offload tiled output to CPU."""
         if self._decoder is None:
-            decoder = model_loader.load_video_vae_decoder(
-                self.vae_path, self._target.device, self._target.dtype
-            )
+            decoder = model_loader.load_video_vae_decoder(self.vae_path, self._target.device, self._target.dtype)
             if not isinstance(decoder, nn.Module):
                 raise TypeError("Expected an LTX video decoder module")
             self._decoder = decoder.requires_grad_(False)
@@ -306,9 +316,7 @@ class LTXVideo(nn.Module):
     def unpatchify(self, tokens: Tensor, shape: torch.Size) -> Tensor:
         return self.patchifier.unpatchify(tokens, VideoLatentShape.from_torch_shape(shape))
 
-    def _place_observations(
-        self, canvas: Tensor, observations: Sequence[Tensor], boxes: Sequence[LatentBox]
-    ) -> Tensor:
+    def _place_observations(self, canvas: Tensor, observations: Sequence[Tensor], boxes: Sequence[LatentBox]) -> Tensor:
         """Fill a private canvas in place and return the observed token mask [B,N] on CPU."""
         if self.patchifier.patch_size != (1, 1, 1):
             raise ValueError("Flexible video masking requires patch_size=1")
@@ -343,7 +351,9 @@ class LTXVideo(nn.Module):
         timestep_sampler: TimestepSampler,
     ) -> ModalityProcessingResult:
         """Prepare Flexible video inputs, velocity targets and a generated-only loss mask."""
-        from ltx_trainer.training_strategies.flexible.conditioning import process_modality
+        from ltx_trainer.training_strategies.flexible.conditioning import (
+            process_modality,
+        )
         from ltx_trainer.training_strategies.flexible.config import MaskConditionConfig
 
         video = self.strategy_config.video
@@ -436,10 +446,9 @@ class LTXVideo(nn.Module):
         keyframes_mask: Tensor,
         context_mask: Tensor | None = None,
         timesteps: Tensor | TokenTimesteps | None = None,
-        joint: JointInput | None = None,
-        backend: str = "sdpa",
+        transformer_fn: Callable[[nn.Module, Modality], Tensor] | None = None,
     ) -> Tensor:
-        """Predict video velocity [B,N,C]. LTX applies timestep scaling and 3D RoPE internally."""
+        """Predict [B,N,C] velocity, optionally passing the loaded net and prepared video to a custom forward."""
         batch, count, _ = tokens.shape
         device = self._target.device
         if positions.shape != (batch, 3, count, 2) or keyframes_mask.shape != (batch, count, 1):
@@ -478,7 +487,7 @@ class LTXVideo(nn.Module):
             keyframes_mask=keyframes_mask.to(device),
         )
         net = self.load_transformer()
-        if joint is not None:
-            return forward_with_memory(net, video, joint, backend)
+        if transformer_fn is not None:
+            return transformer_fn(net, video)
         velocity, _ = net(video=video, audio=None, perturbations=None)
         return velocity

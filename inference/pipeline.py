@@ -1,32 +1,25 @@
-"""Baseline and hierarchical LTX-2.5 video outpainting inference."""
+"""Shared input, model, and output pipeline for HiCoD inference."""
 
 from __future__ import annotations
 
-import argparse
 import time
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import torch
 import torch.nn.functional as F
 import yaml
-from ltx_core.components.diffusion_steps import EulerDiffusionStep
 from ltx_core.components.guiders import MultiModalGuider, MultiModalGuiderParams
-from ltx_core.components.noisers import GaussianNoiser
-from ltx_core.devices import cleanup_accelerator_memory
 from ltx_core.tiling import DimensionSizeConfig, TileSizeConfig
-from ltx_core.utils import to_denoised
-from ltx_pipelines.utils.helpers import post_process_latent, timesteps_from_mask
 from ltx_trainer.media_utils import read_video, save_video
 
-from inference.joint import JointConfig, denoise_joint
-from models.ltx import LTXVideo, project_path
-from models.ltx import align_frames as _align_frames
-from models.observation_memory import ObservationMemoryBank
+from hicod.memory import ObservationMemoryBank
+from inference.baseline import denoise_baseline
+from inference.hierarchical import JointConfig, denoise_joint
+from models.ltx import LTXVideo, align_frames, project_path
 
 
-def _resolve_position(
+def resolve_position(
     value: list[int] | None,
     direction: str,
     *,
@@ -59,7 +52,7 @@ def _resolve_position(
     return x, y
 
 
-def _validate_spatial_alignment(
+def validate_spatial_alignment(
     *,
     canvas: tuple[int, int],
     observation: tuple[int, int],
@@ -75,66 +68,8 @@ def _validate_spatial_alignment(
         raise ValueError(f"Values must align to the VAE spatial grid: {', '.join(invalid)}")
 
 
-def _denoise_baseline(
-    model: LTXVideo,
-    observation_latent: torch.Tensor,
-    latent_box: tuple[int, int, int, int],
-    canvas_size: tuple[int, int],
-    fps: float,
-    contexts: torch.Tensor,
-    masks: torch.Tensor,
-    guider: MultiModalGuider,
-    generator: torch.Generator,
-    steps: int,
-) -> torch.Tensor:
-    state = model.spatial_state([observation_latent], [latent_box], canvas_size=canvas_size, fps=fps)
-    state = GaussianNoiser(generator)(state)
-    observed = state.denoise_mask.tensor == 0
-    max_observed_drift = (state.latent - state.clean_latent).abs().masked_fill(~observed, 0).amax()
-    latent_shape = torch.Size((1, observation_latent.shape[0], observation_latent.shape[1], *canvas_size))
-    sigmas = model.sigmas(steps, model.unpatchify(state.latent, latent_shape))
-    stepper = EulerDiffusionStep()
-
-    for step_index, sigma in enumerate(sigmas[:-1]):
-        timesteps = timesteps_from_mask(state.denoise_mask.tensor, sigma)
-        predictions = []
-        for context, mask in zip(contexts.split(1), masks.split(1), strict=True):
-            velocity = model(
-                state.latent,
-                context=context,
-                context_mask=mask,
-                sigma=sigma,
-                timesteps=timesteps,
-                positions=state.positions,
-                keyframes_mask=state.keyframes_mask,
-            )
-            if not torch.isfinite(velocity).all():
-                raise FloatingPointError(f"Non-finite velocity at denoising step {step_index}")
-            predictions.append(to_denoised(state.latent, velocity, timesteps))
-        denoised = guider.calculate(
-            predictions[0],
-            predictions[1] if len(predictions) > 1 else 0.0,
-            0.0,
-            0.0,
-            state.denoise_mask.tensor,
-        )
-        denoised = post_process_latent(denoised, state.denoise_mask.tensor, state.clean_latent)
-        state = replace(state, latent=stepper.step(state.latent, denoised, sigmas, step_index))
-        drift = (state.latent - state.clean_latent).abs().masked_fill(~observed, 0).amax()
-        max_observed_drift = torch.maximum(max_observed_drift, drift)
-        print(f"Euler step {step_index + 1}/{steps}", flush=True)
-
-    observed_drift = max_observed_drift.item()
-    if observed_drift != 0:
-        raise RuntimeError(f"Observed latent changed during denoising; max drift={observed_drift}")
-
-    return model.unpatchify(state.latent, latent_shape)
-
-
 @torch.inference_mode()
-def run(
-    config: dict[str, Any], *, input_path: Path, checkpoint: Path | None, output_path: Path
-) -> dict[str, Any]:
+def run(config: dict[str, Any], *, input_path: Path, checkpoint: Path | None, output_path: Path) -> dict[str, Any]:
     started = time.perf_counter()
     pipeline = config.get("pipeline", "baseline")
     if pipeline not in ("baseline", "hierarchical"):
@@ -155,7 +90,7 @@ def run(
     source_size = list(source.shape[-2:])
     if requested_frames is not None and source_frames < requested_frames:
         raise ValueError(f"Input has {source_frames} frames, fewer than requested {requested_frames}")
-    observation, frame_adjustment = _align_frames(source, scale.time, config["frame_alignment"])
+    observation, frame_adjustment = align_frames(source, scale.time, config["frame_alignment"])
     del source
     fps = float(source_fps if config.get("fps") is None else config["fps"])
     if not fps.is_integer() or fps <= 0:
@@ -166,17 +101,15 @@ def run(
     if observation_size is not None:
         if len(observation_size) != 2:
             raise ValueError("observation_size must be [height, width]")
-        observation = F.interpolate(
-            observation, size=tuple(observation_size), mode="bilinear", align_corners=False
-        )
+        observation = F.interpolate(observation, size=tuple(observation_size), mode="bilinear", align_corners=False)
     obs_h, obs_w = observation.shape[-2:]
-    position = _resolve_position(
+    position = resolve_position(
         config.get("observation_position"),
         config["outpaint_direction"],
         canvas=canvas,
         observation=(obs_h, obs_w),
     )
-    _validate_spatial_alignment(
+    validate_spatial_alignment(
         canvas=canvas,
         observation=(obs_h, obs_w),
         position=position,
@@ -221,7 +154,7 @@ def run(
     counts: dict[str, int] = {}
     if joint is None:
         steps = int(config["denoising_steps"])
-        generated_latent = _denoise_baseline(
+        generated_latent = denoise_baseline(
             model, observation_latent, latent_box, canvas_size, fps, contexts, masks, guider, generator, steps
         )
     else:
@@ -238,8 +171,7 @@ def run(
         generated_latent = denoise_joint(model, bank, contexts, masks, guider, generator, joint, stats=counts)
     y1, x1, y2, x2 = latent_box
     observed_drift = (generated_latent[0, :, :, y1:y2, x1:x2] - observation_latent).abs().amax().item()
-    model.transformer = None
-    cleanup_accelerator_memory(device)
+    model.release_transformer()
     decoded = model.decode_video(generated_latent, generator=generator, tiling_config=tiling)[0].float().cpu()
     if decoded.shape != (3, len(observation), *canvas):
         raise RuntimeError(f"Unexpected decoded video shape {tuple(decoded.shape)}")
@@ -258,16 +190,17 @@ def run(
     else:
         peak_gib = 0.0
     elapsed = time.perf_counter() - started
-    effective_config = {
-        **config,
+    paths = {
         "input": str(input_path.relative_to(root)),
         "checkpoint": None if checkpoint is None else str(checkpoint.relative_to(root)),
         "output": str(output_path.relative_to(root)),
     }
+    effective_config = {
+        **config,
+        **paths,
+    }
     settings = {
-        "input": str(input_path.relative_to(root)),
-        "checkpoint": None if checkpoint is None else str(checkpoint.relative_to(root)),
-        "output": str(output_path.relative_to(root)),
+        **paths,
         "source_frames": source_frames,
         "source_size": source_size,
         "processed_frames": int(observation.shape[0]),
@@ -292,41 +225,3 @@ def run(
     settings_path = output_path.with_suffix(".yaml")
     settings_path.write_text(yaml.safe_dump(settings, sort_keys=False))
     return settings
-
-
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", default="configs/inference.yaml")
-    parser.add_argument("--pipeline", choices=("baseline", "hierarchical"))
-    for key in ("input", "checkpoint", "output", "prompt", "negative-prompt", "device", "outpaint-direction"):
-        parser.add_argument("--" + key)
-    for key in ("frames", "fps", "canvas-width", "canvas-height", "seed", "denoising-steps"):
-        parser.add_argument("--" + key, type=int)
-    parser.add_argument("--observation-position", type=int, nargs=2, metavar=("X", "Y"))
-    parser.add_argument("--observation-size", type=int, nargs=2, metavar=("HEIGHT", "WIDTH"))
-    parser.add_argument("--guidance-scale", type=float)
-    parser.add_argument("--precision", choices=("bf16", "fp32"))
-    args = vars(parser.parse_args())
-    config = yaml.safe_load(project_path(args.pop("config")).read_text())
-    if (args["pipeline"] or config.get("pipeline")) == "hierarchical" and args["denoising_steps"] is not None:
-        config["hierarchical"]["denoising_steps"] = args.pop("denoising_steps")
-    config.update({key: value for key, value in args.items() if value is not None})
-    if not config.get("input"):
-        parser.error("Set input in the config or pass --input with a project-relative video path")
-    input_path = project_path(config["input"])
-    checkpoint_value = config.get("checkpoint")
-    checkpoint = None if checkpoint_value is None else project_path(checkpoint_value)
-    output_path = project_path(config["output"])
-    if output_path.suffix.lower() != ".mp4" or output_path == input_path:
-        raise ValueError("Choose an MP4 output path distinct from the input")
-    if not input_path.is_file():
-        raise FileNotFoundError(input_path)
-    if checkpoint is not None and not checkpoint.is_file():
-        raise FileNotFoundError(checkpoint)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    settings = run(config, input_path=input_path, checkpoint=checkpoint, output_path=output_path)
-    print(yaml.safe_dump(settings, sort_keys=False), end="")
-
-
-if __name__ == "__main__":
-    main()

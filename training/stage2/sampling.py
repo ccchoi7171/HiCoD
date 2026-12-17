@@ -1,4 +1,4 @@
-"""Stage 2 temporal layouts for one cached observation clip."""
+"""Stage 2 temporal layouts for a long video with a single observation crop."""
 
 from __future__ import annotations
 

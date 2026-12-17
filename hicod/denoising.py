@@ -1,0 +1,60 @@
+"""Mixed-noise flow matching and per-frame Euler updates on the same joint token layout."""
+
+import torch
+from ltx_core.components.diffusion_steps import EulerDiffusionStep
+from ltx_core.utils import to_denoised
+from torch import Tensor
+
+from hicod.dit import JointInput, prepare_joint_input
+from hicod.memory import MemoryInput, ObservationMemoryBank
+from models.ltx import LTXVideo
+
+
+def training_pair(
+    model: LTXVideo,
+    bank: ObservationMemoryBank,
+    gt: Tensor,
+    ids: tuple[int, ...],
+    sigmas: Tensor,
+    noise: Tensor,
+    *,
+    memory: MemoryInput | None = None,
+) -> tuple[JointInput, Tensor]:
+    """Mix each active frame at its own sigma and mask the velocity target to generated cells."""
+    if gt.shape != (bank.latent.shape[0], bank.latent.shape[1], *bank.canvas_size) or not gt.is_floating_point():
+        raise ValueError("Expected a full GT clip aligned to the observation bank")
+    if not ids or any(type(i) is not int or not 0 <= i < bank.num_frames for i in ids):
+        raise ValueError("Invalid active frame indices")
+    if not noise.is_floating_point():
+        raise ValueError("Expected floating point noise")
+    clean = gt.index_select(1, torch.tensor(ids, device=gt.device)).unsqueeze(0).to(noise)
+    if clean.shape != noise.shape or sigmas.shape != (len(ids),):
+        raise ValueError("Expected one noise frame and one sigma per active frame")
+    # LTX Flexible flow interpolation and velocity, broadcast over space only.
+    levels = sigmas.to(device=noise.device, dtype=torch.float32).view(1, 1, -1, 1, 1)
+    active = ((1 - levels) * clean + levels * noise).to(noise.dtype)
+    window = prepare_joint_input(model, bank, active, ids, sigmas, memory)
+    target = model.patchify(noise - clean).to(window.tokens.device)
+    return window, target.masked_fill(~window.generation_mask[:, : window.active_count, None], 0)
+
+
+@torch.no_grad()
+def step_active(model: LTXVideo, window: JointInput, velocity: Tensor, next_sigmas: Tensor) -> Tensor:
+    """Run official Euler on each moving frame. Return [1,C,K,H,W] in input order."""
+    active = window.tokens[:, : window.active_count]
+    if velocity.shape != active.shape or next_sigmas.shape != window.sigmas.shape:
+        raise ValueError("Expected active-only velocity and one next sigma per frame")
+    levels = torch.stack((window.sigmas, next_sigmas.to(window.sigmas)), dim=-1)
+    if not ((levels[:, 1] >= 0) & (levels[:, 1] <= levels[:, 0])).all():
+        raise ValueError("Next sigma must be between zero and the current sigma")
+    stepper = EulerDiffusionStep()
+    updated = []
+    for (a, b), schedule in zip(window.active_ranges.values(), levels, strict=True):
+        x = active[:, a:b]
+        if schedule[0] == schedule[1]:
+            updated.append(x)
+            continue
+        denoised = to_denoised(x, velocity[:, a:b], schedule[0])
+        proposal = stepper.step(x, denoised, schedule, 0)
+        updated.append(torch.where(window.generation_mask[:, a:b, None], proposal, x))
+    return model.unpatchify(torch.cat(updated, dim=1), window.canvas_shape)

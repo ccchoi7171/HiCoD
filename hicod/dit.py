@@ -11,11 +11,11 @@ from ltx_core.guidance.perturbations import BatchedPerturbationConfig
 from ltx_core.model.transformer import Modality, TokenTimesteps
 from torch import Tensor, nn
 
-from models.joint_attention import JointAttention, Span, joint_attention
+from hicod.attention import JointAttention, Span, joint_attention
 
 if TYPE_CHECKING:
+    from hicod.memory import MemoryInput, ObservationMemoryBank
     from models.ltx import LTXVideo
-    from models.observation_memory import MemoryInput, ObservationMemoryBank
 
 
 @dataclass(frozen=True)
@@ -61,7 +61,7 @@ def prepare_joint_input(
         raise ValueError("Active canvas must be floating [1,C,K,H,W] matching the bank")
     if model.scale_factors != bank.scale_factors or model.patchifier.patch_size != (1, 1, 1):
         raise ValueError("Observation bank and LTX video grid must match")
-    active = active.to(device=model._target.device)
+    active = active.to(device=model.device)
     sigmas = sigmas.to(device=active.device, dtype=torch.float32)
     if sigmas.shape != (len(ids),) or not ((sigmas >= 0) & (sigmas <= 1)).all():
         raise ValueError("Expected one finite flow sigma in [0,1] per active latent")
@@ -130,6 +130,7 @@ def forward_with_memory(net: nn.Module, video: Modality, window: JointInput, bac
     )
     if plan.valid_count != video.latent.shape[1]:
         raise ValueError("Memory token ranges do not match the input sequence")
+    enable_joint_attention(net)
     # Pass the immutable plan through the block arguments, including checkpoint
     # recomputation. Disable the single default rotation, not QK normalization.
     args = replace(args, positional_embeddings=None, self_attention_mask=plan)
@@ -139,10 +140,13 @@ def forward_with_memory(net: nn.Module, video: Modality, window: JointInput, bac
 
 
 def enable_joint_attention(net: nn.Module) -> None:
-    """Install a stateless masked-kernel dispatch only on video self-attention."""
+    """Install the joint dispatch once per video block, retaining its native mask handler."""
     for block in net.transformer_blocks:
         attn = block.attn1
-        attn.masked_attention_function = partial(_masked, fallback=attn.masked_attention_function)
+        handler = attn.masked_attention_function
+        if isinstance(handler, partial) and handler.func is _masked:
+            continue
+        attn.masked_attention_function = partial(_masked, fallback=handler)
 
 
 def predict_joint(
@@ -173,8 +177,7 @@ def predict_joint(
         timesteps=window.timesteps,
         keyframes_mask=window.keyframes_mask,
         positions=window.actual_positions if with_memory else window.relative_positions,
-        joint=window if with_memory else None,
-        backend=backend,
+        transformer_fn=partial(forward_with_memory, window=window, backend=backend) if with_memory else None,
     )
     n = window.active_count
     return velocity[:, :n].masked_fill(~window.generation_mask[:, :n, None], 0)
