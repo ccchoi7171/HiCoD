@@ -30,7 +30,7 @@ training_strategy:
     skip_audio: true
   video:
     is_generated: true
-    latents_dir: latents
+    latents_dir: videos
     conditions:
       - type: mask
         # Flexible batch key for the in-memory mask built from each observation box.

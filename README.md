@@ -55,8 +55,10 @@ Set the prompt with `--prompt` and optionally supply a trained LoRA using
 
 ## Training
 
-Prepare matched RGB clips, ground-truth latents and text features as described
-in the [data guide](docs/training.md#datasets). The baseline encodes a fresh
+Place matching MP4 and JSON files in `dataset/videos/<split>/` and
+`dataset/captions/<split>/`. Put their GT latents and text features in
+`cache/videos/<split>/` and `cache/captions/<split>/`, respectively.
+See the [data guide](docs/training.md#datasets). The baseline encodes a fresh
 RGB observation crop at each visit. The default run takes five optimizer steps.
 
 ```bash

@@ -52,15 +52,29 @@ class CachedDataset(Dataset[dict[str, Any]]):
         self._draw = 0
         self._rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
         self.window = CLIP_LATENTS if dataset == "121f" else long_window
-        self.root = project_path(Path(root) / "cache" / dataset)
-        self.videos = project_path(Path(root) / "dataset" / dataset)
+        root = Path(root)
+        sources: list[tuple[Path, str]] = []
+        if root.is_relative_to("cache/caption768-v1"):
+            # The separate caption verifier builds a temporary three-file view,
+            # then rebinds self.root and self.videos to its staging directories.
+            self.root = project_path(root / "cache" / dataset)
+            self.videos = project_path(root / "dataset" / dataset)
+            self._latents = Path("latents")
+            self._conditions = Path("conditions")
+        else:
+            self.root = project_path(root / "cache")
+            self.videos = project_path(root / "dataset/videos" / dataset)
+            self._latents = Path("videos") / dataset
+            self._conditions = Path("captions") / dataset
+            sources.append((project_path(root / "dataset/captions" / dataset), "*.json"))
+        sources.extend(((self.root / self._latents, "*.pt"), (self.root / self._conditions, "*.pt")))
         ids = {p.stem for p in self.videos.glob("*.mp4")}
-        for field in ("latents", "conditions"):
-            cached = {p.stem for p in (self.root / field).glob("*.pt")}
-            if cached != ids:
+        for directory, pattern in sources:
+            found = {p.stem for p in directory.glob(pattern)}
+            if found != ids:
                 raise ValueError(
-                    f"{dataset}/{field}: unmatched IDs, missing {sorted(ids - cached)[:3]}, "
-                    f"extra {sorted(cached - ids)[:3]}"
+                    f"{directory}: unmatched IDs relative to {self.videos}, "
+                    f"missing {sorted(ids - found)[:3]}, extra {sorted(found - ids)[:3]}"
                 )
         if not ids:
             raise ValueError(f"No matched RGB, GT and text samples for {dataset}")
@@ -70,7 +84,7 @@ class CachedDataset(Dataset[dict[str, Any]]):
         return len(self.sample_ids)
 
     def conditions(self, sample_id: str) -> dict[str, Tensor]:
-        record = torch.load(self.root / "conditions" / f"{sample_id}.pt", map_location="cpu", weights_only=True)
+        record = torch.load(self.root / self._conditions / f"{sample_id}.pt", map_location="cpu", weights_only=True)
         if not isinstance(record, dict):
             raise TypeError(f"{sample_id}: expected a text cache record")
         result = {key: value for key, value in record.items() if isinstance(value, Tensor)}
@@ -96,7 +110,7 @@ class CachedDataset(Dataset[dict[str, Any]]):
         """Read a baseline window or the original-time prefix required by a joint layout."""
         sample_id = self.sample_ids[index]
         record = torch.load(
-            self.root / "latents" / f"{sample_id}.pt",
+            self.root / self._latents / f"{sample_id}.pt",
             map_location="cpu",
             weights_only=True,
             mmap=self.dataset == "longvideos",

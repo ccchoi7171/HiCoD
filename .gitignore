@@ -1,14 +1,16 @@
 # Local data and generated artifacts
 /models/Qwen3-Omni-30B-A3B-Thinking/
 /dataset/**
-!/dataset/121f/
-!/dataset/longvideos/
-!/dataset/*/.gitkeep
+!/dataset/videos/
+!/dataset/captions/
+!/dataset/*/121f/
+!/dataset/*/longvideos/
+!/dataset/*/*/.gitkeep
 /cache/**
-!/cache/121f/
-!/cache/longvideos/
-!/cache/*/latents/
-!/cache/*/conditions/
+!/cache/videos/
+!/cache/captions/
+!/cache/*/121f/
+!/cache/*/longvideos/
 !/cache/*/*/.gitkeep
 /inputs/*
 /outputs/*

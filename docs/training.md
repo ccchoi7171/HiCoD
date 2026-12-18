@@ -3,15 +3,21 @@
 ## Datasets
 
 Choose `dataset: 121f` or `dataset: longvideos` in [train.yaml](../configs/train.yaml).
-The loader requires exactly matching IDs for the three project-relative paths
-below. Both splits use 768×768 RGB at 24 fps. The first has 121 frames per
-video and the second accepts variable durations.
+Use the same filename stem for each sample in all four directories. Both
+splits use 768×768 RGB at 24 fps. The planned dataset contains 20,000 clips
+of 121 frames in `121f` and 3,000 variable-length clips in `longvideos`.
+The loader also accepts smaller matched sets, including held-out validation data.
 
 | Path | Contents |
 | --- | --- |
-| `dataset/<split>/<id>.mp4` | RGB source with the same framing and time origin as the GT |
-| `cache/<split>/latents/<id>.pt` | GT `latents` [128,T,24,24], `num_frames`, `height`, `width`, `fps` |
-| `cache/<split>/conditions/<id>.pt` | Pre-connector video and audio prompt features plus binary prompt attention mask |
+| `dataset/videos/<split>/<id>.mp4` | RGB source with the same framing and time origin as the GT |
+| `dataset/captions/<split>/<id>.json` | Source caption used to produce the text features |
+| `cache/videos/<split>/<id>.pt` | GT `latents` [128,T,24,24], `num_frames`, `height`, `width`, `fps` |
+| `cache/captions/<split>/<id>.pt` | Pre-connector video and audio prompt features plus binary prompt attention mask |
+
+The loader checks the four ID sets at startup. Training reads text features
+from the PT cache and skips parsing the source JSON. Regenerate the matching
+caption cache whenever the text changes.
 
 The training canvas side is set by `spatial_mask.canvas_size` in pixels.
 The LTX Video VAE downsamples each spatial axis by 32. At 768×768 the

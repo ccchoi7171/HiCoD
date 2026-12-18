@@ -1,5 +1,5 @@
 base_config: configs/base.yaml
-dataset: 121f  # 121f or longvideos
+dataset: 121f  # Split under dataset/{videos,captions} and cache/{videos,captions}
 long_window: 16  # Maximum latent frames per longvideos baseline clip
 device: cuda
 precision: bf16
