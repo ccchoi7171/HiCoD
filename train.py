@@ -1,4 +1,4 @@
-"""Train the baseline, sparse mixed-noise Stage 1 or memory-corrected HiCoD Stage 2."""
+"""Train the baseline, sparse mixed-noise Stage 1 or HiCoD Stage 2 with reference utility."""
 
 import argparse
 
@@ -43,8 +43,13 @@ def main() -> None:
     stage2 = parser.add_argument_group("Stage 2")
     stage2.add_argument(
         "--contrast",
-        choices=("zero", "shuffle", "full"),
+        choices=("zero", "shuffle", "summary", "full", "gradient", "perturb", "new_observed", "new_generated"),
         help="Select one --validate --diagnose control, keeping the normal prediction fixed",
+    )
+    stage2.add_argument(
+        "--utility-mode",
+        choices=("measurement", "revision"),
+        help="Force one Utility mode for Stage 2 --dry-run only",
     )
     stage2.add_argument("--stage1-adapter", help="Stage 1 .safetensors for a fresh Stage 2 run")
     stage2.add_argument("--allow-random-init", action="store_true", help="Verification only, initialize a fresh LoRA")
@@ -91,8 +96,6 @@ def main() -> None:
             parser.error("--inference-steps requires --validate and a positive count")
         flags["inference_steps"] = steps or 0
     else:
-        from training.stage2.runner import run as run_stage2
-
         contrast = args.pop("contrast")
         if contrast:
             if not (flags["validate"] and flags["diagnose"]):
@@ -100,10 +103,16 @@ def main() -> None:
             config["validation"]["contrast"] = contrast
         flags["cases"] = args.pop("case")
         flags["allow_random_init"] = args.pop("allow_random_init")
+        utility_mode = args.pop("utility_mode")
+        if utility_mode and not flags["dry_run"]:
+            parser.error("--utility-mode requires --dry-run")
+        flags["utility_mode"] = utility_mode
     config.update({key: value for key, value in args.items() if value is not None})
     if stage == "stage1":
         run_stage1(config, **flags)
     else:
+        from training.stage2.runner import run as run_stage2
+
         run_stage2(config, **flags)
 
 

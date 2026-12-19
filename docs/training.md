@@ -289,7 +289,10 @@ See the [Stage 2 guide](stage2.md) for the schedule, pilot settings, verified
 entry points and checkpoint contract. Both stages use the same quartet index,
 source split, crop encoder and generated-region flow objective. Stage 2 also
 samples an inference step, packs the observed neighbours of each Active and
-supervises sparse attention margins inside the same DiT call.
+learns a shared bias for each generated query and permitted source group.
+Measurement supervises a predictor using the local flow gradient. Revision
+uses its predictions to change the actual joint attention. Each draw runs one
+mode and backpropagates through a single model call.
 
 `training.stage2.long_clip.prepare_pair` and `sample_stage2` remain available
 for legacy prefix callers. The training runner uses `epoch_plans`, `read_draw`

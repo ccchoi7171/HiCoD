@@ -6,7 +6,6 @@ import hashlib
 import json
 import random
 from collections import Counter
-from dataclasses import replace
 from statistics import fmean
 
 import torch
@@ -14,14 +13,13 @@ from safetensors import safe_open
 
 from hicod.dit import predict_joint
 from hicod.schedule import initial_depth
+from hicod.utility import UtilityAux
 from models.ltx import project_path
 from training.objective import joint_loss
 from training.observation import STRIDE
 from training.stage1.active import _frame_count, timestamp
 from training.stage1.index import Sample
 from training.stage2.active import Example, prepare, read_draw
-from training.stage2.matching import MatchLabels, build_matches
-from training.stage2.objective import stage2_loss
 from training.stage2.sampling import Stage2Plan, plan_case
 
 
@@ -71,10 +69,10 @@ def cases_for(sample: Sample, cfg: dict, cases: list[str] | None = None, *, vali
 
 def validation_spec(cfg: dict, held_out: list[Sample]) -> dict:
     """Bind the validation policy and each original to the portable inference adapter."""
-    fields = ("seed", "precision", "spatial_mask", "hierarchical", "memory", "matching", "loss")
+    fields = ("seed", "precision", "spatial_mask", "hierarchical", "memory", "utility")
     policy = {key: cfg[key] for key in fields}
     policy.update(
-        version=1,
+        version=2,
         k=cfg["validation"]["k"],
         long_states=cfg["validation"]["long_states"],
         late_steps=cfg["sampling"]["late_steps"],
@@ -110,78 +108,50 @@ def _metrics(example: Example, velocity: torch.Tensor) -> dict:
     return stats
 
 
-@torch.no_grad()
-def _examples(labels, aux):
-    """One reproducible candidate per relation, with the pre-correction hard negative held fixed."""
-    result = {}
-    for relation, name in enumerate(("am", "aa")):
-        valid = (labels.relation == relation) & (labels.confidence > 0)
-        valid &= aux.valid[0, :, 0] & aux.valid[0, :, 1:].any(-1)
-        if not valid.any():
-            continue
-        preferred = valid & (labels.directions == 0)
-        row = int(torch.where(preferred if preferred.any() else valid)[0][0])
-        before = aux.before[0, row]
-        after = aux.after[0, row]
-        index = int(before[1:].masked_fill(~aux.valid[0, row, 1:], -torch.inf).argmax()) + 1
-        result[name] = {
-            "block": int(aux.block_indices[0]),
-            "query_positive_negative": labels.pairs[row, [0, 1, index + 1]].tolist(),
-            "margin_before": float(before[0] - before[index]),
-            "margin_after": float(after[0] - after[index]),
-            "confidence": float(labels.confidence[row]),
-        }
-    return result
-
-
-def predict_loss(model, example: Example, cfg: dict, *, profile: bool):
-    """Return the single combined scalar, prediction and detached counters for the current draw."""
-    window = example.window
-    info = example.info
-    use_correction = bool(cfg["correction"]["enabled"] and window.memory and window.memory.token_count)
+def _prediction(model, example: Example, cfg: dict, *, profile: bool, utility_mode: str):
+    """The only normal draw path. No explicit bias gradients or counterfactual calls."""
+    window, info = example.window, example.info
+    enabled = bool(cfg["utility"]["enabled"] and window.memory and window.memory.token_count)
+    if enabled and utility_mode not in ("measurement", "revision"):
+        raise ValueError("Missing mode for a memory draw")
     start = timestamp(model.device, profile)
-    supervised = cfg["loss"]["lambda_am"] or cfg["loss"]["lambda_aa"]
-    labels = (
-        build_matches(example, cfg)
-        if use_correction and (supervised or not model.training)
-        else MatchLabels.empty(cfg["matching"]["negatives"], reason="no_supervision")
-    )
-    info["matches"] = labels.stats
-    labels = labels.to(model.device)
-    matched = timestamp(model.device, profile)
     result = predict_joint(
         model,
         window,
         example.context,
         example.context_mask,
         prompt_sigma=cfg["hierarchical"]["prompt_sigma"],
-        score_pairs=labels.pairs if use_correction else None,
-        score_relations=labels.relation if use_correction else None,
-        return_aux=use_correction,
+        utility_mode=utility_mode,
+        disable_utility=not enabled,
+        return_aux=enabled,
         profile=profile,
     )
     velocity, aux = result if isinstance(result, tuple) else (result, None)
-    if use_correction and aux is None:
-        raise RuntimeError("Missing Stage 2 correction scores")
+    if enabled and not isinstance(aux, UtilityAux):
+        raise RuntimeError("Missing Stage 2 utility outputs")
     predicted = timestamp(model.device, profile)
     fm = joint_loss(window, velocity, example.target)
-    losses = stage2_loss(fm, aux, labels, cfg["loss"])
-    total, info["losses"] = losses.total, losses.stats
-    if profile and aux is not None:
-        info["correction"] = {
-            "examples": _examples(labels, aux),
-            "timings": aux.timings,
-            "blocks": aux.block_indices.tolist(),
-            "valid_queries": aux.valid_queries.tolist(),
-            "gate_mean": aux.gate_mean.detach().tolist(),
-            "gate_histogram": aux.gate_histogram.tolist() if aux.gate_histogram is not None else [],
-            "gate_min": aux.gate_min.detach().tolist(),
-            "gate_max": aux.gate_max.detach().tolist(),
-            "lookup_elements": aux.lookup_elements.tolist(),
-            "relative_norm": (aux.correction_norm / aux.hidden_norm.clamp_min(1e-12)).detach().tolist(),
-        }
+    penalty = aux.weighted_u2 if aux is not None else fm.new_zeros(())
+    total = fm + penalty
+    count = int(aux.valid.sum()) if aux is not None else 0
+    info["utility_mode"] = utility_mode if count else "off"
+    info["losses"] = {
+        "loss_fm": fm.detach().item(),
+        "weighted_u2": penalty.detach().item(),
+        "loss_train": total.detach().item(),
+        "valid_groups": count,
+    }
+    if profile and count:
+        from training.stage2.diagnostics import describe
+
+        info["utility"] = describe(aux)
     if profile:
-        info.update(matcher_s=matched - start, forward_s=predicted - matched, **_metrics(example, velocity))
+        info.update(forward_s=predicted - start, **_metrics(example, velocity))
+    return total, velocity, aux
+
+
+def predict_loss(model, example: Example, cfg: dict, *, profile: bool, utility_mode: str = "revision"):
+    total, velocity, _ = _prediction(model, example, cfg, profile=profile, utility_mode=utility_mode)
     return total, velocity
 
 
@@ -191,57 +161,6 @@ def peak(device: torch.device) -> dict:
     return {
         "allocated_gib": torch.cuda.max_memory_allocated(device) / 2**30,
         "reserved_gib": torch.cuda.max_memory_reserved(device) / 2**30,
-    }
-
-
-def _contrast(model, example, velocity, sample, cfg):
-    """One optional no-grad intervention. Keep original positions, sigmas, mask, text and epsilon."""
-    mode = cfg["validation"]["contrast"]
-    window = example.window
-    if not window.memory or not window.memory.token_count:
-        return {"skipped": "no_memory"}
-    if mode == "shuffle":
-        tokens = window.tokens.clone()
-        tokens[:, window.active_count :] = tokens[:, window.active_count :].flip(1)
-        window = replace(window, tokens=tokens)
-    elif mode == "full":
-        if cfg["memory"] != "sparse":
-            return {"skipped": "already_full"}
-        full = dict(cfg, memory="full")
-        draw = read_draw(sample, full, example.plan, 0, validation=True)
-        reference = prepare(model, draw, full, None, profile=True)
-        window = reference.window
-        # VAE chunk boundaries can round BF16 values differently. Keep the original Active
-        # tokens and the shared memory cells bitwise fixed for this counterfactual.
-        source = example.window
-        tokens = window.tokens.clone()
-        tokens[:, : window.active_count] = source.tokens[:, : source.active_count]
-        for frame_id, (start, stop) in source.memory.frame_token_ranges.items():
-            a, b = window.memory.frame_token_ranges[frame_id]
-            tokens[:, window.active_count + a : window.active_count + b] = source.tokens[
-                :, source.active_count + start : source.active_count + stop
-            ]
-        window = replace(window, tokens=tokens)
-    start = timestamp(model.device, True)
-    alt = predict_joint(
-        model,
-        window,
-        example.context,
-        example.context_mask,
-        prompt_sigma=cfg["hierarchical"]["prompt_sigma"],
-        disable_correction=mode == "zero",
-    )
-    elapsed = timestamp(model.device, True) - start
-    control = joint_loss(window, alt, example.target).item()
-    return {
-        "mode": mode,
-        "control_fm": control,
-        "control_minus_normal_fm": control - example.info["losses"]["fm"],
-        "velocity_delta_mse": joint_loss(window, alt, velocity).item(),
-        "memory_tokens": window.memory.token_count,
-        "forward_s": elapsed,
-        **peak(model.device),
-        **({"full_input": reference.info} if mode == "full" else {}),
     }
 
 
@@ -263,24 +182,27 @@ def evaluate(model, held_out, cfg, *, diagnose=False) -> dict:
                         torch.cuda.reset_peak_memory_stats(model.device)
                     draw = read_draw(sample, cfg, plan, 0, validation=True)
                     ex = prepare(model, draw, cfg, None, profile=True)
-                    total, velocity = predict_loss(model, ex, cfg, profile=True)
+                    total, velocity, aux = _prediction(model, ex, cfg, profile=True, utility_mode="revision")
                     if not torch.isfinite(total):
                         raise FloatingPointError("Non-finite Stage 2 validation loss")
                     ex.info.update(peak(model.device))
                     if diagnose:
                         if devices:
                             torch.cuda.reset_peak_memory_stats(model.device)
-                        ex.info["diagnostic"] = _contrast(model, ex, velocity, sample, cfg)
+                        from training.stage2.diagnostics import contrast
+
+                        diagnostic = contrast(model, ex, velocity, aux, sample, cfg)
+                        ex.info["diagnostic"] = {**diagnostic, **peak(model.device)}
                     rows.append(ex.info)
-                    del draw, ex, velocity
+                    del draw, ex, velocity, aux
     finally:
         model.train(mode)
         random.setstate(python_rng)
     if not rows:
         raise ValueError("No held-out cases")
     return {
-        "loss": fmean(r["losses"]["total"] for r in rows),
-        "fm": fmean(r["losses"]["fm"] for r in rows),
+        "loss": fmean(r["losses"]["loss_train"] for r in rows),
+        "fm": fmean(r["losses"]["loss_fm"] for r in rows),
         "depth_counts": dict(Counter(r["depth"] for r in rows)),
         "span_counts": dict(Counter(r["span"] for r in rows)),
         "sigma_tenths": dict(Counter(int(s * 10) for r in rows for s in r["sigmas"])),

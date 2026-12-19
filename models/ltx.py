@@ -100,35 +100,86 @@ def stage2_metadata(metadata: dict[str, str]) -> dict | None:
     if "hicod_stage2" not in metadata:
         return None
     spec = json.loads(metadata["hicod_stage2"])
-    if (
-        not isinstance(spec, dict)
-        or spec.get("version") != 1
-        or not all(isinstance(spec.get(key), dict) for key in ("correction", "hierarchical", "base", "loss"))
-        or "hicod_lora" not in metadata
-    ):
+    if not isinstance(spec, dict) or "hicod_lora" not in metadata:
         raise ValueError("Invalid or unsupported HiCoD Stage 2 adapter")
+    version = spec.get("version")
+    if type(version) is not int:
+        raise ValueError("Invalid or unsupported HiCoD Stage 2 adapter")
+    expected = {
+        1: {"version", "base", "correction", "hierarchical", "loss"},
+        2: {"version", "base", "hierarchical", "utility"},
+    }.get(version)
+    if expected is None or set(spec) != expected:
+        raise ValueError("Invalid or unsupported HiCoD Stage 2 adapter")
+    if not isinstance(spec["base"], dict) or not isinstance(spec["hierarchical"], dict):
+        raise TypeError("Invalid HiCoD Stage 2 model or schedule metadata")
+    base = spec["base"]
+    if (
+        set(base) != {"backbone", "revision", "patch_size", "model_path"}
+        or any(not isinstance(base[key], str) or not base[key] for key in ("backbone", "revision", "model_path"))
+        or type(base["patch_size"]) is not int
+        or base["patch_size"] < 1
+    ):
+        raise ValueError("Invalid HiCoD Stage 2 base-model metadata")
+    from inference.hierarchical import JointConfig
+
+    JointConfig(**spec["hierarchical"])
+    if version == 1:
+        from training.stage2.objective import validate_loss
+
+        correction = spec["correction"]
+        if not isinstance(correction, dict) or set(correction) != {"enabled", "blocks", "rank", "gate_bias"}:
+            raise ValueError("Invalid legacy Stage 2 correction metadata")
+        blocks = correction["blocks"]
+        if (
+            type(correction["enabled"]) is not bool
+            or type(correction["rank"]) is not int
+            or correction["rank"] < 1
+            or type(correction["gate_bias"]) not in (int, float)
+            or not torch.isfinite(torch.tensor(correction["gate_bias"], dtype=torch.float64))
+            or not isinstance(blocks, list)
+            or (correction["enabled"] and not blocks)
+            or any(type(block) is not int or block < 0 for block in blocks)
+            or len(set(blocks)) != len(blocks)
+        ):
+            raise ValueError("Invalid legacy Stage 2 correction metadata")
+        validate_loss(spec["loss"])
+    else:
+        from hicod.utility import validate_utility
+
+        validate_utility(spec["utility"])
     return spec
 
 
-def _restore_correction(base: nn.Module, config: dict, weights: dict[str, Tensor], trainable: bool) -> None:
-    from hicod.correction import install_corrections
-
+def _restore_stage2(base: nn.Module, spec: dict, weights: dict[str, Tensor], trainable: bool) -> None:
+    """Consume the versioned Stage 2 tensors, leaving only LoRA for the PEFT loader."""
+    name = "correction" if spec["version"] == 1 else "utility"
+    config = spec[name]
+    prefix = name + "."
+    state = {k.removeprefix(prefix): weights.pop(k) for k in list(weights) if k.startswith(prefix)}
     if not config["enabled"]:
-        if weights:
-            raise ValueError("Disabled correction has unexpected weights")
+        if state:
+            raise ValueError(f"Disabled {name} has unexpected weights")
         return
-    modules = install_corrections(base, config)
+    if name == "correction":
+        from hicod.correction import install_corrections
+
+        modules = install_corrections(base, config)
+    else:
+        from hicod.utility import install_utilities
+
+        modules = install_utilities(base, config)
     expected = modules.state_dict()
     if (
         not expected
-        or weights.keys() != expected.keys()
+        or state.keys() != expected.keys()
         or any(
             value.shape != expected[key].shape or value.dtype != expected[key].dtype or not torch.isfinite(value).all()
-            for key, value in weights.items()
+            for key, value in state.items()
         )
     ):
-        raise ValueError("Stage 2 correction weights are missing, unexpected or invalid")
-    modules.load_state_dict(weights, strict=True)
+        raise ValueError(f"Stage 2 {name} weights are missing, unexpected or invalid")
+    modules.load_state_dict(state, strict=True)
     modules.requires_grad_(trainable)
 
 
@@ -257,12 +308,7 @@ class LTXVideo(nn.Module):
 
                 weights = load_file(project_path(adapter_path))
                 if spec:
-                    correction = {
-                        key.removeprefix("correction."): weights.pop(key)
-                        for key in list(weights)
-                        if key.startswith("correction.")
-                    }
-                    _restore_correction(base, spec["correction"], correction, train_lora)
+                    _restore_stage2(base, spec, weights, train_lora)
                     self.stage2_spec = spec
                 if weights.keys() != adapter_weights(self.transformer).keys():
                     raise ValueError("LoRA keys do not match the video Transformer")

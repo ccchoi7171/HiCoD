@@ -1,9 +1,10 @@
 # Stage 2 training and evaluation
 
-Stage 2 continues a Stage 1 video LoRA. A selected self-attention block reads
-nearby observations, adjusts generated Active features and uses the adjusted
-Q/K/V in the real joint attention. One draw runs one DiT prediction and one
-backward through the sum of flow matching and attention supervision.
+Stage 2 continues a Stage 1 video LoRA. A small predictor estimates how
+changing each permitted source group's attention logit would affect the
+current window's generated-region flow loss. Each draw chooses Measurement
+or Revision and makes one DiT prediction and one ordinary backward. The
+direct observation K/V path stays active in both modes.
 
 ## Before training
 
@@ -18,20 +19,30 @@ UUID-only clips came from different originals. Supply the same verified
 ```bash
 python train.py --stage stage2 --check-data
 python train.py --stage stage2 --simulate 35000
-PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1 python tests/test_stage2.py
+export PYTHONPATH=. PYTHONDONTWRITEBYTECODE=1
+python tests/test_utility_math.py
+python tests/test_utility_ltx.py
+python tests/test_stage2.py  # v1 regression
 ```
 
 The inventory checks every quartet's names and status, then a bounded set of
-payloads. The simulation uses synthetic lengths, including boundary cases.
-The CPU tests construct a one-block FP32 LTX with PEFT without loading weights.
+payloads. Without length metadata it scans Long MP4 headers for boundary
+cases. Training resolves missing frame counts on four CPU threads before
+loading the model and retains them only in process. Each draw still checks
+all four input file stamps and verifies the decoded frame count. The simulation uses synthetic lengths, including boundary cases.
+The CPU tests cover FP64 reference gradients, perturbations and small FP32
+LTX models with PEFT. Optimizer updates in these tests use only those tiny models.
 
 For a limited backward without a trained adapter, use the verification-only
 flag below. Named samples require `--allow-partial` and their original split.
 This example needs the named Long clip and its three matching files.
 
 ```bash
-python train.py --stage stage2 --dry-run --allow-random-init --allow-partial \
-  --sample longvideos/m6mRtshNxQw_0034227_0037827 --case 32:8 --case 32:16
+for mode in measurement revision; do
+  python train.py --stage stage2 --dry-run --allow-random-init --allow-partial \
+    --sample longvideos/m6mRtshNxQw_0034227_0037827 --utility-mode "$mode" \
+    --case 32:8 --case 33:8 --case 32:16
+done
 python train.py --stage stage2 --validate --allow-random-init --validation-limit 1
 ```
 
@@ -73,51 +84,76 @@ At depth zero each Active retains its spatial observation and Memory is empty.
 Hierarchical inference uses all permitted Memory. Setting `memory: full` in
 the training configuration provides a full-context comparison.
 
-## What receives gradients
+The pilot source weights allocate 20% to Short late draws (4,600 expected
+per epoch) and 80% to Long. Conditional Long weights allocate 10% each to
+depths 5 through 1 and depth-zero entry, 20% to progress and 20% to the
+last eight steps. Positive-depth entry probability is 0.25. The K policy
+mixes 8, 16 and full at 70%, 20% and 10% before feasibility filtering.
+For a future Stage 1 mixing experiment, use the same CPU `epoch_plans`
+or `plan_case` to select aligned `ids` and `sigmas`, then call the common
+`training_pair` with Active crops only and no temporal Memory. The existing
+Stage 1 sampler and mixture remain the defaults.
 
-The corrector uses the native normalized Q/K and actual RoPE over allowed
-Memory keys only. It subtracts the Active value from the retrieved value
-and passes this difference through a low-rank SiLU projection. A sigmoid
-gate reads the query sigma and RMS difference. The up projection starts at
-zero. Only generated Active rows with references receive this residual.
-A second projection of the corrected hidden state supplies the Q/K/V of the
-single joint softmax. Active pairs use rank-based RoPE and Memory edges use
-actual time and position. The original head gate, output projection and
-remaining block operations are preserved.
+## Gradient-supervised reference utility
 
-[Matching](../training/stage2/matching.py) builds clean-latent pseudo-labels.
-Mutual matches, spatial separation, similarity thresholds and a cycle through
-another Active constrain candidates. Observed candidates map to actual
-compressed cells. A cell without an unambiguous negative can still provide
-context. The gate and generation path are independent of these labels.
+At the selected video self-attention blocks (pilot block 23, zero based),
+[UtilityLayout](../hicod/utility.py) assigns one group to every key. In
+`split` mode each Active time has observed and generated groups. The
+`frame` alternative uses one group per Active. Each packed Memory frame
+has its own group, even when shared by two owners. Invalid or empty groups,
+observed queries, Memory queries and padding never receive a shift.
+An Active with no Memory references keeps its original attention.
 
-The [objective](../training/stage2/objective.py) compares head-mean scaled logits.
-The hardest negative among the fixed candidates is selected before correction
-and held fixed for both scores. For detached initial margin b the target is
-min(μ, b + δ) below μ and max(μ, b − tolerance) otherwise. The loss is the
-squared positive shortfall of the corrected margin. It is confidence-normalized
-within each block and averaged over valid blocks, separately for Active to
-Memory (AM) and Active to Active (AA). Empty relations contribute zero. The
-total is generated-region flow loss plus λ_AM times AM plus λ_AA times AA.
+The width-32 shared MLP takes normalized query features, group means of
+K and V, the mean of permitted Memory summaries, signed log time difference,
+source kind, log compression and query/source sigma. Observed and Memory
+source sigmas are zero. A mixed frame uses its mean token sigma. The last
+linear layer starts at zero. The predictor only sees current block inputs.
+Memory features can carry indirect information through preceding blocks.
 
-| Comparison | correction.enabled | loss.lambda_am | loss.lambda_aa |
-| --- | --- | --- | --- |
-| Original Memory path | false | 0 | 0 |
-| Correction trained by flow only | true | 0 | 0 |
-| Flow and AM | true | positive | 0 |
-| Flow, AM and AA | true | positive | positive |
+The native QK normalization and relationship-specific RoPE precede a
+single softmax over legal keys. Active-to-Active uses relative positions.
+All Memory relations use actual positions. [SDPA](../hicod/attention.py)
+gathers legal keys and adds a head-shared bias in query chunks of 128,
+keeping the original head scale. Storage for one expanded mask is
+`[1,1,chunk,legal_keys]`. The group tensors are FP32. CUDA BF16 casts the
+expanded mask at the SDPA boundary. The dense backend is for small tests.
 
-Keep `matching.enabled` on for attention supervision. Set both weights to zero
-when disabling matching. Each ablation starts in a separate output directory.
+Let g be the partial derivative of the normalized per-draw flow loss F with
+respect to the group shift at zero. For one query, a group's g sums
+`p_j * dot(dF/dH, V_j - H)` over its keys and heads. Summing g over all
+permitted groups gives zero. A positive value of −g predicts improvement
+for an infinitesimal increase. A small group mass can attenuate this signal.
+
+* **Measurement** uses `b = 2 λ c (u − stopgrad(u)) / N` and
+  `loss_train = F(b) + λ sum(u²)/N` on valid pairs. N counts each
+  block/query/group once across the draw. At zero forward bias, the extra
+  derivative is `2 λ (u + c g) / N`. This matches the first derivative of
+  the explicit MSE against a frozen −c g, including through shared LoRA
+  features. Its scalar value differs. The training log separates
+  `loss_fm`, `weighted_u2` and `loss_train`. Only explicit diagnostics
+  compute `utility_mse`.
+* **Revision** uses `b = β tanh(u)` and `loss_train = F(b)`. The actual
+  attention shift trains the predictor and LoRA. Inference and validation
+  use Revision. `beta: 0` bypasses the shift. `enabled: false` omits the
+  predictor from a new run. Empty Memory or zero valid pairs use FM alone.
+
+The pilot samples Measurement with probability 0.5 on Memory draws from a
+deterministic draw seed. `loss_weight` (λ), `beta` (β) and `target_scale`
+(c) start at 1. Fixed positive c changes target units and scales only the
+Measurement bias coefficient. Choose it jointly with β. Inspect gradient
+norms, zero fractions and quantiles before increasing it. External gradient
+accumulation divides the whole scalar once. Checkpoint replay returns
+auxiliary tensors explicitly and never adds a second penalty.
 
 ## Training and checkpoints
 
-Review the source and depth weights, K mixture, late length, block IDs, rank,
-matching criteria, loss weights, learning rates, accumulation, validation
+Review the source and depth weights, K mixture, late length, block IDs, grouping,
+MLP width, mode probability, λ, c, β, learning rates, accumulation, validation
 budget and epoch count before starting. The pilot uses 23,000 draws, one
 video per microbatch and accumulation 4 for 5,750 updates per epoch. A final
 short group divides by its actual size. The best checkpoint minimizes mean
-held-out generated-region flow loss. The constant learning-rate scheduler,
+held-out Revision generated-region flow loss. The constant learning-rate scheduler,
 optimizer, RNG, cursor and data signature are in the paired `.pt` file.
 
 Set `STAGE1_ADAPTER` to a project-relative Stage 1 `.safetensors` path.
@@ -142,8 +178,10 @@ python train.py --stage stage2 --resume outputs/stage2/last.safetensors --output
 Use the same settings and matching checkpoint pair for resume. Preserve file
 timestamps when moving the data. Increase the total `--epochs` to continue
 past an already completed budget. To branch from a best checkpoint, use an
-empty output directory. A Stage 2 `.safetensors` contains the LoRA, correction,
-model and schedule metadata needed for inference. Loading checks all required
+empty output directory. A Stage 2 `.safetensors` stores LoRA, `utility.*` tensors and
+version 2 metadata for the predictor, base model and hierarchical schedule.
+Version 1 adapters remain available for legacy inference. The old
+`matching.py` and `objective.py` are isolated experiments. Loading checks all required
 weights and the hierarchical schedule. A LoRA-only adapter uses its old path.
 
 ## Fixed validation and inference
@@ -157,17 +195,29 @@ python infer.py --pipeline hierarchical --checkpoint "$CKPT" --input inputs/samp
 
 A checkpoint can evaluate a subset of the fixed validation originals recorded
 when training started. Zero as a limit requests all held-out originals. Keep
-the recorded policy and membership for comparisons. Track fixed negatives
-and dynamic hard negatives separately. A positive control-minus-normal flow
-difference favors the normal path. Report denominators with both wrong-to-right
-and right-to-wrong rates. New and existing frames are grouped by birth within
-the current depth. Only the entry step actually inserts the new frames.
+the recorded policy and membership for comparisons. New and existing
+frames are grouped by birth within the current depth. Only its entry step
+inserts new frames. Standard validation is no-grad and restores RNG state.
 
-Only explicit diagnostic validation runs an extra prediction. Choose `zero`
-to bypass the residual, `shuffle` to reverse the packed Memory content at fixed
-positions, or `full` to add omitted Memory with common inputs held fixed.
-No-memory cases skip the control. The forward timings include different
-diagnostic work, and whole-draw peaks may include VAE encoding. Use paired
-runs and repeated measurements for performance claims. Gate histograms count
-eligible generated tokens in ten equal-width bins on [0,1]. No matcher,
-target or auxiliary score collection is needed at inference.
+### Optional held-out interventions
+
+Use one `--contrast` with `--validate --diagnose` per invocation. These are
+additional, frozen predictions on the same window, text, noise and mask.
+No-memory windows skip the intervention. Choose a small validation limit.
+
+| Control | Only change | Interpretation |
+| --- | --- | --- |
+| `zero` | Set every valid bias to zero | Positive control-minus-normal FM favors the learned bias |
+| `shuffle` | Rotate whole Memory frames within identical compression and token shapes | Tests direct content at unchanged positions and ownership |
+| `summary` | Replace the explicit summary by the earliest permitted frame, or zero for a single reference | Keeps K/V and previous-block features. Tests only the explicit input |
+| `full` | Add omitted legal Memory while preserving common inputs | Measures the sparse-context approximation |
+| `new_observed`, `new_generated` | Add δ to one class of new keys for existing queries | Reports existing-frame FM at entry and progress. Requires split groups |
+| `gradient` | Use a zero leaf bias under a local grad-enabled context | Measures g, actual MSE, zero baseline, sign and rank. Parameters are frozen |
+| `perturb` | Probe both signs of δ at the strongest absolute gradients | Reports −δg and actual FM decreases, near-zero count and average-rank Spearman |
+
+`validation.probes` bounds the number of coordinates (two calls each).
+`validation.delta` is a logit shift. Perturbation uses a separate no-grad
+zero baseline to account for kernel differences. Near-zero values are
+excluded from sign and rank scores. Constant ranks give a null correlation.
+The reported mass profile samples one generated query per owner and block.
+These local diagnostics cannot establish long-rollout video quality.

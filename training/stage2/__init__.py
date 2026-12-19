@@ -1,1 +1,1 @@
-"""Schedule-aligned joint denoising and observation-guided attention correction."""
+"""Schedule-aligned joint denoising with gradient-supervised reference utility."""

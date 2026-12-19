@@ -63,38 +63,23 @@ sampling:
   k_weights: {'8': 0.70, '16': 0.20, full: 0.10}
   entry_probability: 0.25
 
-correction:
+utility:
   enabled: true
   blocks: [23]  # zero-based video self-attention indices
-  rank: 32
-  gate_bias: -2.0
-
-matching:
-  enabled: true
-  max_queries: 64
-  max_pairs: 128
-  max_temporal_distance: null
-  generated_key_confidence: 0.5
-  negatives: 4
-  min_similarity: 0.75
-  min_margin: 0.05
-  cycle_tolerance: 2.0
-  negative_exclusion_radius: 2
-  negative_similarity_max: 0.65
-  boundary_width: 2
-loss:
-  margin: 0.5
-  max_improvement: 0.4
-  keep_tolerance: 0.1
-  lambda_am: 0.1
-  lambda_aa: 0.05
+  grouping: split  # split | frame
+  width: 32
+  measurement_probability: 0.5
+  loss_weight: 1.0
+  beta: 1.0
+  target_scale: 1.0
+  query_chunk: 128
 
 cpu_prefetch: true
 gradient_checkpointing: true
 gradient_accumulation_steps: 4
 epochs: 1
 learning_rate: 0.0001
-correction_learning_rate: 0.0001
+utility_learning_rate: 0.0001
 weight_decay: 0.01
 max_grad_norm: 1.0
 save_every: 500
@@ -104,4 +89,6 @@ validation_limit: 2  # Per subset. 0 uses every held-out original.
 validation:
   k: 8  # Positive integer or full, independent of the training mixture
   long_states: [entry, progress]  # Also supports first, zero_entry and late
-  contrast: zero  # --validate --diagnose compares zero, shuffle or full against the normal pass
+  contrast: zero  # Selected only by explicit --validate --diagnose
+  delta: 0.05
+  probes: 8

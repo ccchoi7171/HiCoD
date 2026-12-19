@@ -12,7 +12,7 @@ also supply observations from other times through shared memory.
 | Hierarchical video outpainting | [infer.py](infer.py) with `--pipeline hierarchical` | Inference pipeline |
 | LTX outpainting baseline | [infer.py](infer.py) or [train.py](train.py) | Inference and single-device LoRA training |
 | HiCoD Stage 1 | [train.py](train.py) with `--stage stage1` | Sparse Short + Long joint LoRA training and fixed validation |
-| HiCoD Stage 2 | [train.py](train.py) with `--stage stage2` | Schedule-aligned joint training, observation-guided attention correction and fixed validation |
+| HiCoD Stage 2 | [train.py](train.py) with `--stage stage2` | Schedule-aligned training, gradient-supervised reference utility and fixed validation |
 
 ## Model setup
 

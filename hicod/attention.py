@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 from typing import TYPE_CHECKING
 
@@ -13,6 +13,7 @@ from torch import Tensor
 
 if TYPE_CHECKING:
     from hicod.correction import CorrectionRuntime
+    from hicod.utility import UtilityRuntime
 
 Span = tuple[int, int]
 RoPE = tuple[Tensor, Tensor]
@@ -32,6 +33,10 @@ class JointAttention:
     generation_mask: Tensor | None = None
     active_sigmas: Tensor | None = None
     correction: CorrectionRuntime | None = None
+    utility: UtilityRuntime | None = None
+    group_bias: Tensor | None = None  # [1, active tokens, source groups], shared over heads
+    key_groups: Tensor | None = None
+    query_chunk: int = 128
 
     @cached_property
     def rows(self) -> tuple[tuple[Span, tuple[Span, ...]], ...]:
@@ -82,11 +87,58 @@ class JointAttention:
 
 def _reference(qr: Tensor, kr: Tensor, qa: Tensor, ka: Tensor, v: Tensor, plan: JointAttention) -> Tensor:
     n = plan.active_count
-    scores = qa.float() @ ka.float().transpose(-2, -1)
-    scores[..., :n, :n] = qr.float() @ kr.float().transpose(-2, -1)
+    dtype = torch.float64 if qa.dtype == torch.float64 else torch.float32
+    scores = qa.to(dtype) @ ka.to(dtype).transpose(-2, -1)
+    scores[..., :n, :n] = qr.to(dtype) @ kr.to(dtype).transpose(-2, -1)
     scores = scores * (qa.shape[-1] ** -0.5)
+    if plan.group_bias is not None:
+        assert plan.key_groups is not None
+        bias = plan.group_bias.index_select(-1, plan.key_groups).unsqueeze(1)
+        scores = scores + F.pad(bias, (0, 0, 0, plan.valid_count - n))
     weights = scores.masked_fill(~plan.dense_mask, -torch.inf).softmax(-1)
-    return (weights @ v.float()).to(v.dtype)
+    return (weights @ v.to(dtype)).to(v.dtype)
+
+
+@torch.no_grad()
+def _sample_mass(q, k, start, groups, scale, plan):
+    """Profile one generated query in each owner row without materializing full attention."""
+    runtime = plan.utility
+    valid = runtime.layout.valid[0, start : start + q.size(2)].any(-1)
+    index = valid.long().argmax()
+    logits = (q[:, :, index : index + 1].float() @ k.float().transpose(-2, -1)) * scale
+    before = logits.softmax(-1).mean((0, 1, 2))
+    adjusted = logits + plan.group_bias[0, start + index].index_select(0, groups)
+    after = adjusted.softmax(-1).mean((0, 1, 2))
+    if valid.any():
+
+        def grouped(weight):
+            return weight.new_zeros(len(runtime.layout.ids)).scatter_add_(0, groups, weight).tolist()
+
+        runtime.mass[str(int(start + index))] = {"before": grouped(before), "after": grouped(after)}
+
+
+def _biased_sdpa(q, k, v, start, keys, scale, plan):
+    # Head-shared additive mask, built only for this owner's legal keys and query chunk.
+    # Align row strides to 8 for memory-efficient CUDA SDPA. Preserve the original scale.
+    groups = torch.cat([plan.key_groups[a:b] for a, b in keys])
+    if plan.utility is not None and plan.utility.profile and plan.utility.mass is not None:
+        _sample_mass(q, k, start, groups, scale, plan)
+    if q.is_cuda and plan.group_bias.requires_grad and not (q.requires_grad or k.requires_grad or v.requires_grad):
+        # CUDA efficient SDPA in torch 2.11 omits backward log-sum-exp storage
+        # when only the mask needs grad. A local leaf requests that storage for
+        # frozen-model probes without making any parameter trainable.
+        q = q.detach().requires_grad_()
+    pieces = []
+    for lo in range(0, q.size(2), plan.query_chunk):
+        hi = min(lo + plan.query_chunk, q.size(2))
+        mask = plan.group_bias[:, start + lo : start + hi].index_select(-1, groups).unsqueeze(1)
+        if q.is_cuda and q.dtype in (torch.bfloat16, torch.float16):
+            mask = mask.to(q.dtype)
+        padding = -mask.size(-1) % 8
+        if padding:
+            mask = F.pad(mask, (0, padding))[..., : groups.numel()]
+        pieces.append(F.scaled_dot_product_attention(q[:, :, lo:hi], k, v, attn_mask=mask, scale=scale))
+    return torch.cat(pieces, dim=2)
 
 
 def _sdpa(qr: Tensor, kr: Tensor, qa: Tensor, ka: Tensor, v: Tensor, plan: JointAttention) -> Tensor:
@@ -113,7 +165,11 @@ def _sdpa(qr: Tensor, kr: Tensor, qa: Tensor, ka: Tensor, v: Tensor, plan: Joint
                 memory_keys = torch.cat([ka[:, :, a:b] for a, b in keys[1:]], dim=2)
                 k = torch.cat((active_keys, F.pad(memory_keys, (width, 0))), dim=2)
                 values = torch.cat([v[:, :, a:b] for a, b in keys], dim=2)
-                out = F.scaled_dot_product_attention(q, k, F.pad(values, (0, width)), scale=scale)[..., :width]
+                padded = F.pad(values, (0, width))
+                if plan.group_bias is None:
+                    out = F.scaled_dot_product_attention(q, k, padded, scale=scale)[..., :width]
+                else:
+                    out = _biased_sdpa(q, k, padded, start, keys, scale, plan)[..., :width]
         else:
             k = torch.cat([ka[:, :, a:b] for a, b in keys], dim=2)
             values = torch.cat([v[:, :, a:b] for a, b in keys], dim=2)
@@ -133,6 +189,28 @@ def joint_attention(q: Tensor, k: Tensor, v: Tensor, heads: int, plan: JointAtte
         raise ValueError("QKV sequences do not match the window")
     if plan.backend not in ("sdpa", "reference"):
         raise ValueError("Expected sdpa or reference attention")
+
+    if plan.utility is not None:
+        runtime = plan.utility
+        bias = runtime.apply(q[:, :total], k[:, :total], v[:, :total])
+        if runtime.profile and runtime.mass is None:
+            runtime.mass = {}
+        elif runtime.profile:
+            # Checkpoint replay does not collect a second set of statistics.
+            plan = replace(plan, utility=None)
+        # A disabled revision must use precisely the original attention kernel.
+        # Never inspect bias values to skip Measurement, whose forward is always zero.
+        if runtime.override is not None or runtime.mode != "revision" or runtime.cfg["beta"] != 0:
+            plan = replace(
+                plan, group_bias=bias, key_groups=runtime.layout.key_groups, query_chunk=runtime.cfg["query_chunk"]
+            )
+    if plan.group_bias is not None and (
+        plan.key_groups is None
+        or plan.key_groups.shape != (total,)
+        or plan.group_bias.shape[:2] != (q.size(0), n)
+        or plan.query_chunk < 1
+    ):
+        raise ValueError("Group bias does not match the packed attention plan")
 
     def split(x: Tensor) -> Tensor:
         return x.unflatten(-1, (heads, -1)).transpose(1, 2)

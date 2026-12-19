@@ -19,7 +19,8 @@ the original LTX handler.
 | [attention.py](../hicod/attention.py) | Reference spans, dual temporal RoPE and one softmax over all permitted keys |
 | [denoising.py](../hicod/denoising.py) | `training_pair` mixes noise and forms targets. `step_active` advances only the generated cells. |
 | [schedule.py](../hicod/schedule.py) | Global Active IDs, birth depths, sigma trajectories and window boundaries |
-| [correction.py](../hicod/correction.py) | Optional Stage 2 hidden residual and sparse attention logits |
+| [utility.py](../hicod/utility.py) | Stage 2 source groups, utility predictor and mode-specific logit bias |
+| [correction.py](../hicod/correction.py) | Legacy v1 checkpoint compatibility |
 
 ## Observation memory and joint attention
 
@@ -51,21 +52,23 @@ optional memory. It blends the predicted velocities across overlapping windows,
 then calls `step_active` once on the complete active set. See the [training
 guide](training.md#joint-training) for how the same architecture is used in training.
 
-### Stage 2 correction
+### Stage 2 reference utility
 
-At each configured block, normalized and timestep-modulated Active features
-query the permitted Memory spans with the native normalized Q/K and actual
-RoPE. A gated low-rank projection of the retrieved value minus the Active
-value changes only generated Active rows. Reprojecting this hidden state
-changes the Q, K and V consumed by the existing joint softmax. Memory and
-observed Active hidden states still participate in the original block.
-No-memory windows use the native video path. The first residual is zero.
+At selected video blocks the predictor reads normalized Q and grouped K/V
+before rotation, plus summaries of permitted observation frames. Source type,
+signed time difference, compression and noise levels enter the same small
+MLP. Each generated Active query can adjust the relative logits of all
+Active sources and its permitted Memory sources. Relative and actual RoPE,
+attention scale and ownership stay unchanged. The normal K/V path includes
+the observations and both directions of Active interaction.
 
-Only supervised calls collect sparse before/after scores as explicit block
-outputs. The matcher reads clean latents on the CPU. Its indices select logit
-entries and never define access, positional embeddings or the gate. A loaded
-Stage 2 adapter runs the same correction with full observation memory in
-hierarchical inference. See the [Stage 2 guide](stage2.md).
+The video block returns predictor outputs and the scalar penalty through
+non-reentrant checkpointing. Measurement evaluates the unshifted logits
+with a differentiable zero bias. Revision applies the predicted bias.
+Depth zero keeps per-frame spatial observations and uses native attention.
+Hierarchical inference restores the v2 predictor alongside LoRA and runs
+Revision on full Memory. See the [Stage 2 guide](stage2.md) for the
+derivation, checkpoints and controlled validation.
 
 ## Inference
 

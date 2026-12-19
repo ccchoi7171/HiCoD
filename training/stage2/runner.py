@@ -7,22 +7,31 @@ import json
 import math
 import random
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
+from dataclasses import replace
 from pathlib import Path
 
 import torch
 from safetensors import safe_open
 
-from hicod.correction import install_corrections
+from hicod.utility import install_utilities
 from models.ltx import LTXVideo, project_path, stage2_metadata
-from training.stage1.active import inspect_contents, timestamp
-from training.stage1.index import build_index
+from training.stage1.active import _frame_count, inspect_contents, timestamp
+from training.stage1.index import Sample, build_index
 from training.stage1.runner import _claim, _record, _subset, prefetch
 from training.stage2.active import prepare, read_draw
 from training.stage2.config import checked_config
 from training.stage2.long_clip import load_adapter
 from training.stage2.sampling import SamplerConfig, epoch_plans, simulate
-from training.stage2.validation import cases_for, descriptor, evaluate, peak, predict_loss, validation_spec
+from training.stage2.validation import (
+    cases_for,
+    descriptor,
+    evaluate,
+    peak,
+    predict_loss,
+    validation_spec,
+)
 from training.trainer import accumulated_step, resume, save_checkpoint
 
 
@@ -35,8 +44,10 @@ def _adapter(cfg: dict, *, verify: bool) -> None:
         spec = stage2_metadata(metadata)
         if bool(spec) != bool(cfg["resume"]):
             raise ValueError("Use --stage1-adapter for LoRA initialization, --resume only for Stage 2")
-        if spec and any(spec[key] != cfg[key] for key in ("correction", "hierarchical", "loss")):
-            raise ValueError("Stage 2 correction, inference schedule or loss differs from checkpoint")
+        if spec and spec["version"] == 1:
+            raise ValueError("Legacy Stage 2 v1 checkpoints are inference-only; the Utility runner requires v2")
+        if spec and spec["version"] == 2 and any(spec[key] != cfg[key] for key in ("utility", "hierarchical")):
+            raise ValueError("Stage 2 utility or inference schedule differs from checkpoint")
         if spec and not verify and not project_path(path).with_suffix(".pt").is_file():
             raise ValueError("Training resume also requires the matching .pt state")
 
@@ -60,24 +71,23 @@ def _model(cfg: dict, *, validation: bool, random_init: bool):
     base = net.get_base_model()
     base.set_gradient_checkpointing(cfg["gradient_checkpointing"] and not validation)
     if not cfg["resume"]:
-        if cfg["correction"]["enabled"]:
-            install_corrections(base, cfg["correction"])
+        if cfg["utility"]["enabled"]:
+            install_utilities(base, cfg["utility"])
         model.stage2_spec = {
-            "version": 1,
+            "version": 2,
             "base": model.base_identity,
-            "correction": cfg["correction"],
             "hierarchical": cfg["hierarchical"],
-            "loss": cfg["loss"],
+            "utility": cfg["utility"],
         }
     groups: dict[str, list] = {"lora": []}
-    if cfg["correction"]["enabled"]:
-        groups["correction"] = []
+    if cfg["utility"]["enabled"]:
+        groups["utility"] = []
     names: dict[str, list[str]] = {key: [] for key in groups}
     seen = set()
     for name, p in model.named_parameters(remove_duplicate=False):
         if not p.requires_grad:
             continue
-        group = "correction" if ".hicod_corrections." in name else "lora" if ".lora_" in name else None
+        group = "utility" if ".hicod_utilities." in name else "lora" if ".lora_" in name else None
         if group not in groups or id(p) in seen:
             raise RuntimeError(f"Unexpected or repeated trainable parameter: {name}")
         groups[group].append(p)
@@ -102,7 +112,7 @@ def _model(cfg: dict, *, validation: bool, random_init: bool):
             }
             for k, params in groups.items()
         },
-        correction=cfg["correction"],
+        utility=cfg["utility"],
         validation=validation,
     )
     return model, groups, empty_prompt
@@ -113,32 +123,47 @@ def _norm(params) -> float:
     return torch.stack(norms).norm().item() if norms else 0.0
 
 
-def _group(model, groups, cfg, draws, empty_prompt, optimizer, *, profile):
+def _utility_mode(cfg: dict, example, draw_seed: int, forced: str | None) -> str:
+    memory = example.window.memory
+    if not cfg["utility"]["enabled"] or not memory or not memory.token_count:
+        return "off"
+    if forced is not None:
+        return forced
+    key = f"{cfg['seed']}:utility-mode:{draw_seed}".encode()
+    draw = int.from_bytes(hashlib.blake2b(key, digest_size=8).digest(), "big") / 2**64
+    return "measurement" if draw < cfg["utility"]["measurement_probability"] else "revision"
+
+
+def _group(model, groups, cfg, draws, empty_prompt, optimizer, *, profile, utility_mode=None):
     device = model.device
     if profile and device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
     start = timestamp(device, profile)
     rows = []
     grad_norms = {}
+    modes: Counter = Counter()
 
     def load(draw):
         sample, plan, seed = draw
         try:
-            return read_draw(sample, cfg, plan, seed)
+            return read_draw(sample, cfg, plan, seed), seed
         except Exception as exc:
             exc.add_note(f"Stage 2 draw {seed}, {plan.sample_key}, step {plan.step}")
             raise
 
     def losses():
-        for draw in prefetch(draws, load, cfg["cpu_prefetch"]):
-            ex = prepare(model, draw, cfg, empty_prompt, profile=profile)
-            loss, _ = predict_loss(model, ex, cfg, profile=profile)
+        for decoded, draw_seed in prefetch(draws, load, cfg["cpu_prefetch"]):
+            ex = prepare(model, decoded, cfg, empty_prompt, profile=profile)
+            mode = _utility_mode(cfg, ex, draw_seed, utility_mode)
+            ex.info["utility_mode"] = mode
+            loss, _ = predict_loss(model, ex, cfg, profile=profile, utility_mode=mode)
+            modes[ex.info["utility_mode"]] += 1
             tick = timestamp(device, profile)
             yield loss
             if profile:
                 ex.info["backward_s"] = timestamp(device, profile) - tick
             rows.append(ex.info)
-            del ex, draw, loss
+            del ex, decoded, loss
         if profile:
             grad_norms.update({key: _norm(params) for key, params in groups.items()})
 
@@ -148,6 +173,7 @@ def _group(model, groups, cfg, draws, empty_prompt, optimizer, *, profile):
         "loss": loss,
         "grad_norm": norm,
         "group_grad_norms": grad_norms,
+        "utility_modes": dict(modes),
         "effective_batch": len(draws),
         "samples": rows,
         "seconds": timestamp(device, profile) - start,
@@ -161,7 +187,7 @@ def _signature(cfg, report):
     settings = {k: v for k, v in cfg.items() if k not in exclude}
     return {
         "stage": "stage2",
-        "version": 1,
+        "version": 2,
         "index": report["fingerprint"],
         "members": report["members"],
         "config": settings,
@@ -169,7 +195,20 @@ def _signature(cfg, report):
     }
 
 
-def _train(model, groups, cfg, training, held_out, report, empty_prompt, output: Path):
+def _training_index(samples: list[Sample]) -> dict[tuple[str, int, str], Sample]:
+    """Resolve missing MP4 lengths once, in stable order, before occupying the accelerator."""
+
+    def resolve(sample: Sample):
+        if sample.frames is None:
+            sample = replace(sample, frames=_frame_count(sample))
+        # descriptor checks the quartet against the inventory after any header read.
+        return descriptor(sample), sample
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return dict(pool.map(resolve, samples))
+
+
+def _train(model, groups, cfg, training_index, held_out, report, empty_prompt, output: Path):
     accum = cfg["gradient_accumulation_steps"]
     sampler = SamplerConfig.from_dict(cfg["sampling"])
     draws = sampler.draws_per_epoch
@@ -177,11 +216,11 @@ def _train(model, groups, cfg, training, held_out, report, empty_prompt, output:
     checks = {math.ceil(i * updates / cfg["validations_per_epoch"]) for i in range(1, cfg["validations_per_epoch"] + 1)}
     signature = _signature(cfg, report)
     state: dict = {"epoch": 0, "next_draw": 0, "best": None, "validation": validation_spec(cfg, held_out)}
-    specs = [descriptor(s) for s in training]
-    by_key = {key[0]: sample for key, sample in zip(specs, training, strict=True)}
+    specs = list(training_index)
+    by_key = {key[0]: sample for key, sample in training_index.items()}
     optimizer = torch.optim.AdamW(
         [
-            {"name": k, "params": params, "lr": cfg["learning_rate" if k == "lora" else "correction_learning_rate"]}
+            {"name": k, "params": params, "lr": cfg["learning_rate" if k == "lora" else "utility_learning_rate"]}
             for k, params in groups.items()
         ],
         weight_decay=cfg["weight_decay"],
@@ -283,6 +322,7 @@ def run(
     diagnose=False,
     allow_random_init=False,
     cases=None,
+    utility_mode=None,
 ):
     """The training branch is the only branch that may create an optimizer or publish output."""
     cfg = checked_config(cfg)
@@ -296,6 +336,8 @@ def run(
         raise ValueError("--diagnose requires --validate")
     if cases and not dry_run:
         raise ValueError("--case requires --dry-run")
+    if utility_mode is not None and (not dry_run or utility_mode not in ("measurement", "revision")):
+        raise ValueError("--utility-mode measurement|revision requires --dry-run")
     if allow_random_init and not (dry_run or validate):
         raise ValueError("Random LoRA initialization is for dry run and validation only")
     choices = sum((bool(cfg["stage1_adapter"]), bool(cfg["resume"]), allow_random_init))
@@ -340,6 +382,7 @@ def run(
     ):
         raise ValueError("Use last.safetensors for in-place resume, or choose an empty output directory")
     with nullcontext() if dry_run or validate else _claim(output, cfg["resume"], stage="stage2"):
+        training_index = {} if dry_run or validate else _training_index(training)
         model, groups, empty_prompt = _model(cfg, validation=validate, random_init=allow_random_init)
         if validate:
             assert validation is not None
@@ -353,9 +396,24 @@ def run(
         elif dry_run:
             for draw in probes:
                 try:
-                    result = _group(model, groups, cfg, [draw], empty_prompt, None, profile=True)
+                    result = _group(
+                        model, groups, cfg, [draw], empty_prompt, None, profile=True, utility_mode=utility_mode
+                    )
                     if not result["group_grad_norms"]["lora"]:
                         raise RuntimeError("Missing Stage 2 LoRA gradient")
+                    signal_expected = any(
+                        row.get("losses", {}).get("valid_groups", 0) > 0
+                        and (
+                            row.get("utility_mode") == "revision"
+                            and cfg["utility"]["beta"] != 0
+                            or row.get("utility_mode") == "measurement"
+                            and cfg["utility"]["loss_weight"] != 0
+                            and cfg["utility"]["target_scale"] != 0
+                        )
+                        for row in result["samples"]
+                    )
+                    if signal_expected and not result["group_grad_norms"].get("utility", 0):
+                        raise RuntimeError("Missing Stage 2 utility gradient")
                 finally:
                     model.zero_grad(set_to_none=True)
                 _record(
@@ -366,4 +424,4 @@ def run(
                     **result,
                 )
         else:
-            _train(model, groups, cfg, training, held_out, report, empty_prompt, output)
+            _train(model, groups, cfg, training_index, held_out, report, empty_prompt, output)

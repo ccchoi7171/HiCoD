@@ -26,14 +26,13 @@ def _number(x, low: float, high: float = math.inf) -> bool:
 
 def checked_config(raw: dict) -> dict:
     """Resolve inference settings once. Never let a training K change the global timeline."""
-    from training.stage2.matching import validate_matching
-    from training.stage2.objective import validate_loss
+    from hicod.utility import validate_utility
 
     _keys(
         raw,
         """stage base_config inference_config device precision seed stage1_adapter resume output_dir
-          data caption_dropout memory spatial_mask sampling correction matching loss cpu_prefetch
-          gradient_checkpointing gradient_accumulation_steps epochs learning_rate correction_learning_rate
+          data caption_dropout memory spatial_mask sampling utility cpu_prefetch
+          gradient_checkpointing gradient_accumulation_steps epochs learning_rate utility_learning_rate
           weight_decay max_grad_norm save_every log_every validations_per_epoch validation_limit validation""",
         "Stage 2",
     )
@@ -54,7 +53,7 @@ def checked_config(raw: dict) -> dict:
     for name in ("cpu_prefetch", "gradient_checkpointing"):
         if type(cfg[name]) is not bool:
             raise ValueError(f"Expected true/false for {name}")
-    for name in ("learning_rate", "correction_learning_rate", "max_grad_norm", "weight_decay"):
+    for name in ("learning_rate", "utility_learning_rate", "max_grad_norm", "weight_decay"):
         if not _number(cfg[name], 0) or (name != "weight_decay" and cfg[name] == 0):
             raise ValueError(f"Invalid {name}")
     if cfg["memory"] not in ("sparse", "full") or not _number(cfg["caption_dropout"], 0, 1):
@@ -115,7 +114,7 @@ def checked_config(raw: dict) -> dict:
     )
     sampler = SamplerConfig.from_dict(cfg["sampling"])
     val = cfg["validation"]
-    _keys(val, "k long_states contrast", "validation")
+    _keys(val, "k long_states contrast delta probes", "validation")
     allowed = {"first", "entry", "progress", "zero_entry", "late"}
     states = val["long_states"]
     if (
@@ -125,28 +124,14 @@ def checked_config(raw: dict) -> dict:
         or not states
         or len(set(states)) != len(states)
         or set(states) - allowed
-        or val["contrast"] not in ("zero", "shuffle", "full")
+        or val["contrast"]
+        not in ("zero", "shuffle", "summary", "full", "gradient", "perturb", "new_observed", "new_generated")
+        or not _number(val["delta"], 0)
+        or val["delta"] == 0
+        or type(val["probes"]) is not int
+        or val["probes"] < 1
         or (val["k"] != "full" and (type(val["k"]) is not int or not 1 <= val["k"] <= sampler.window_size))
     ):
         raise ValueError("Invalid validation limit, K, long states or contrast")
-    correction = cfg["correction"]
-    _keys(correction, "enabled blocks rank gate_bias", "correction")
-    blocks = correction["blocks"]
-    if (
-        type(correction["enabled"]) is not bool
-        or type(correction["rank"]) is not int
-        or correction["rank"] < 1
-        or not _number(correction["gate_bias"], -math.inf)
-        or not isinstance(blocks, list)
-        or (correction["enabled"] and not blocks)
-        or any(type(i) is not int or i < 0 for i in blocks)
-        or len(set(blocks)) != len(blocks)
-    ):
-        raise ValueError("Invalid correction settings")
-    validate_matching(cfg["matching"])
-    validate_loss(cfg["loss"])
-    if (cfg["loss"]["lambda_aa"] or cfg["loss"]["lambda_am"]) and (
-        not correction["enabled"] or not cfg["matching"]["enabled"]
-    ):
-        raise ValueError("Correction losses require enabled correction and matching")
+    validate_utility(cfg["utility"])
     return cfg

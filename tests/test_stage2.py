@@ -14,7 +14,7 @@ from peft import LoraConfig, get_peft_model
 from hicod.attention import JointAttention, joint_attention
 from hicod.correction import install_corrections, sparse_attention_scores
 from hicod.denoising import training_pair
-from hicod.dit import predict_joint
+from hicod.dit import CorrectionAux, predict_joint
 from hicod.memory import ObservationMemoryBank, build_observation_memory
 from models import ltx
 from training.stage2.matching import AA, AM, MatchLabels
@@ -149,6 +149,7 @@ def test_score_labels_cannot_change_velocity_gate_or_correction() -> None:
         score_relations=relations,
         return_aux=True,
     )
+    assert isinstance(second_aux, CorrectionAux)
     assert torch.equal(first_velocity, second_velocity)
     assert torch.equal(first_aux.gate_mean, second_aux.gate_mean)
     assert torch.equal(first_aux.correction_norm, second_aux.correction_norm)
@@ -255,6 +256,7 @@ def test_frozen_tiny_ltx_correction_only_updates_flip_wrong_pairs_and_preserve_g
             score_relations=relations,
             return_aux=True,
         )
+        assert isinstance(aux, CorrectionAux)
         before = aux.before[0, :, 0] - aux.before[0, :, 1]
         after = aux.after[0, :, 0] - aux.after[0, :, 1]
         initial_before = aux.before.detach().clone() if initial_before is None else initial_before
@@ -274,6 +276,7 @@ def test_frozen_tiny_ltx_correction_only_updates_flip_wrong_pairs_and_preserve_g
     assert update < 10
     assert before[[0, 2]].lt(0).all() and after[[0, 2]].gt(0).all()
     assert before[[1, 3]].gt(0).all() and after[[1, 3]].gt(0).all()
+    assert isinstance(aux, CorrectionAux)
     assert torch.equal(aux.before, initial_before)
     assert gradient_after_first_update is not None
     assert gradient_after_first_update["down"] > 0 and gradient_after_first_update["gate"] > 0
@@ -459,6 +462,7 @@ def test_corrected_sdpa_matches_dense_output_and_gradient():
         )
         loss = velocity.square().mean() + correction_losses(aux, labels, CFG).total
         grad = torch.autograd.grad(loss, tuple(corrections.parameters()))
+        assert isinstance(aux, CorrectionAux)
         assert aux.gate_histogram is not None
         assert torch.equal(aux.gate_histogram.sum(-1), aux.valid_queries.long())
         results.append((velocity, grad))

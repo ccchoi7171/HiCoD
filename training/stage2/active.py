@@ -65,7 +65,6 @@ class Example:
     context_mask: Tensor
     plan: Stage2Plan
     info: dict[str, Any]
-    gt: Tensor
 
 
 @torch.no_grad()
@@ -226,4 +225,4 @@ def prepare(
         vae_s=encoded - tick,
         packing_s=finished - encoded,
     )
-    return Example(window, target, context, context_mask, decoded.plan, decoded.info, decoded.gt)
+    return Example(window, target, context, context_mask, decoded.plan, decoded.info)

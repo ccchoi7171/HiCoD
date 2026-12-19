@@ -16,7 +16,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 from torch.utils.data import DataLoader, DistributedSampler
 
-from models.ltx import LTXVideo, adapter_weights, project_path
+from models.ltx import LTXVideo, adapter_weights, project_path, stage2_metadata
 from training.data import CachedDataset, collate_samples
 from training.observation import encode_observations
 
@@ -121,11 +121,17 @@ def save_checkpoint(
     if stage2:
         if not model.stage2_spec:
             raise ValueError("Missing Stage 2 checkpoint specification")
-        if model.stage2_spec["correction"]["enabled"]:
-            modules = model.load_transformer().get_base_model().hicod_corrections
+        encoded = json.dumps(model.stage2_spec, allow_nan=False)
+        stage2_metadata({"hicod_stage2": encoded, "hicod_lora": "present"})
+        version = model.stage2_spec["version"]
+        name = "correction" if version == 1 else "utility"
+        config = model.stage2_spec[name]
+        if config["enabled"]:
+            base = model.load_transformer().get_base_model()
+            modules = getattr(base, "hicod_corrections" if version == 1 else "hicod_utilities", None)
             if not modules:
-                raise ValueError("Cannot save an incomplete Stage 2 correction")
-            weights.update({"correction." + k: v.contiguous().cpu() for k, v in modules.state_dict().items()})
+                raise ValueError(f"Cannot save an incomplete Stage 2 {name}")
+            weights.update({f"{name}." + key: value.contiguous().cpu() for key, value in modules.state_dict().items()})
     if not all(torch.isfinite(t).all() for t in weights.values()):
         raise FloatingPointError("Non-finite adapter weights")
     metadata = {"hicod_lora": lora.model_dump_json(), "step": str(step), "run_id": token}
@@ -138,7 +144,7 @@ def save_checkpoint(
         "cuda_rng": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
     }
     if stage2:
-        metadata["hicod_stage2"] = json.dumps(model.stage2_spec, allow_nan=False)
+        metadata["hicod_stage2"] = encoded
     if stage_state is not None:
         state["stage2" if stage2 else "stage1"] = stage_state
         if "validation" in stage_state:

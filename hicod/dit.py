@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from functools import partial
 from typing import TYPE_CHECKING, Literal, overload
@@ -13,6 +14,7 @@ from torch import Tensor, nn
 
 from hicod.attention import JointAttention, Span, joint_attention
 from hicod.correction import CorrectionRuntime
+from hicod.utility import UtilityAux, UtilityLayout, UtilityRuntime
 
 if TYPE_CHECKING:
     from ltx_core.model.transformer.transformer_args import TransformerArgs
@@ -167,6 +169,111 @@ def _run_video_blocks(net: nn.Module, args: TransformerArgs) -> Tensor:
     return net._process_output(net.scale_shift_table, net.norm_out, net.proj_out, result.x, result.timestep_embedding)
 
 
+def _run_tapped_blocks(
+    net: nn.Module,
+    args: TransformerArgs,
+    plan: JointAttention,
+    runtimes: Mapping[int, CorrectionRuntime | UtilityRuntime],
+    *,
+    checkpoint_diagnostic: bool = False,
+) -> tuple[Tensor, list[tuple[Tensor, ...]], list[int]]:
+    """Expose selected outputs through native non-reentrant checkpoint replay exactly once."""
+    enable_joint_attention(net)
+    perturbations = BatchedPerturbationConfig.empty(1, net.num_blocks, args.x.device, args.x.dtype)
+    captures: list[tuple[Tensor, ...]] = []
+    block_indices: list[int] = []
+    video = args
+    for index, block in enumerate(net.transformer_blocks):
+        video = net.block_input_processor(
+            video,
+            perturbations,
+            index,
+            self_attn_type=PerturbationType.SKIP_VIDEO_SELF_ATTN,
+            cross_attn_type=PerturbationType.SKIP_A2V_CROSS_ATTN,
+        )
+        runtime = runtimes.get(index)
+        if runtime is not None:
+            selected = (
+                replace(plan, utility=runtime)
+                if isinstance(runtime, UtilityRuntime)
+                else replace(plan, correction=runtime)
+            )
+            video = replace(video, self_attention_mask=selected)
+
+        def run_block(video_args, audio_args, *, _block=block, _runtime=runtime):
+            if _runtime is None or not _runtime.collect:
+                return _block(video=video_args, audio=audio_args)
+            try:
+                video_out, audio_out = _block(video=video_args, audio=audio_args)
+                if _runtime.capture is None:
+                    raise RuntimeError("Selected attention block did not produce diagnostics")
+                return video_out, audio_out, *_runtime.capture
+            finally:
+                # Non-reentrant checkpointing can stop inside the block during replay.
+                _runtime.capture = None
+
+        if (net._enable_gradient_checkpointing and net.training) or checkpoint_diagnostic:
+            output = torch.utils.checkpoint.checkpoint(run_block, video, None, use_reentrant=False)
+        else:
+            output = run_block(video, None)
+        video = output[0]
+        if runtime is not None and runtime.collect:
+            captures.append(tuple(output[2:]))
+            block_indices.append(index)
+        video = replace(video, self_attention_mask=plan)
+
+    prediction = net._process_output(
+        net.scale_shift_table, net.norm_out, net.proj_out, video.x, video.timestep_embedding
+    )
+    return prediction, captures, block_indices
+
+
+def _run_utility_blocks(net, args, plan, kernels, mode, override, summary, profile, return_aux):
+    modules = net.hicod_utilities
+    cfg = net.hicod_utility_config
+    layout = UtilityLayout.build(plan, kernels, cfg["grouping"])
+    blocks = tuple(map(int, modules.keys()))
+    valid = layout.valid.expand(len(blocks), *layout.valid.shape)
+    count = int(layout.valid.sum()) * len(blocks)
+    if override is not None and override.shape != valid.shape:
+        raise ValueError("Bias intervention must match [blocks,1,active_tokens,groups]")
+    if mode not in ("measurement", "revision"):
+        raise ValueError("Expected measurement or revision for memory utility")
+    if count == 0 or (mode == "revision" and cfg["beta"] == 0 and override is None and not return_aux):
+        prediction = _run_video_blocks(net, args)
+        if not return_aux:
+            return prediction
+        zero = prediction.new_zeros(valid.shape, dtype=torch.float32)
+        return prediction, UtilityAux(zero, valid, zero, zero.new_zeros(()), layout, blocks, ())
+    runtimes = {
+        index: UtilityRuntime(
+            modules[str(index)],
+            layout,
+            cfg,
+            mode,
+            count,
+            None if override is None else override[i],
+            summary,
+            return_aux,
+            profile,
+        )
+        for i, index in enumerate(blocks)
+    }
+    prediction, captures, _ = _run_tapped_blocks(
+        net,
+        args,
+        plan,
+        runtimes,
+        checkpoint_diagnostic=override is not None and override.requires_grad,
+    )
+    if not return_aux:
+        return prediction
+    u, bias, penalties = (torch.stack(parts) for parts in zip(*captures, strict=True))
+    return prediction, UtilityAux(
+        u, valid, bias, penalties.sum(), layout, blocks, tuple(r.mass or {} for r in runtimes.values())
+    )
+
+
 def _run_corrected_blocks(
     net: nn.Module,
     args: TransformerArgs,
@@ -181,54 +288,12 @@ def _run_corrected_blocks(
     corrections = getattr(net, "hicod_corrections", None)
     if corrections is None or not corrections:
         raise ValueError("Correction was requested before install_corrections")
-    perturbations = BatchedPerturbationConfig.empty(1, net.num_blocks, args.x.device, args.x.dtype)
-    timings = []
-    captures: list[tuple[Tensor, ...]] = []
-    block_indices: list[int] = []
-    video = args
-    for index, block in enumerate(net.transformer_blocks):
-        video = net.block_input_processor(
-            video,
-            perturbations,
-            index,
-            self_attn_type=PerturbationType.SKIP_VIDEO_SELF_ATTN,
-            cross_attn_type=PerturbationType.SKIP_A2V_CROSS_ATTN,
-        )
-        key = str(index)
-        runtime = None
-        if key in corrections:
-            runtime = CorrectionRuntime(
-                corrections[key], score_pairs, score_relations, profile=profile, collect=return_aux
-            )
-            video = replace(video, self_attention_mask=replace(plan, correction=runtime))
-
-        def run_block(video_args, audio_args, *, _block=block, _runtime=runtime):
-            if _runtime is None or not _runtime.collect:
-                return _block(video=video_args, audio=audio_args)
-            try:
-                video_out, audio_out = _block(video=video_args, audio=audio_args)
-                if _runtime.capture is None:
-                    raise RuntimeError("Selected correction block did not produce diagnostics")
-                return video_out, audio_out, *_runtime.capture
-            finally:
-                # Non-reentrant checkpointing can stop inside the block during replay.
-                _runtime.capture = None
-
-        if net._enable_gradient_checkpointing and net.training:
-            output = torch.utils.checkpoint.checkpoint(run_block, video, None, use_reentrant=False)
-        else:
-            output = run_block(video, None)
-        video = output[0]
-        if runtime is not None and runtime.collect:
-            captures.append(tuple(output[2:]))
-            block_indices.append(index)
-            if runtime.timings:
-                timings.append(runtime.timings)
-        video = replace(video, self_attention_mask=plan)
-
-    prediction = net._process_output(
-        net.scale_shift_table, net.norm_out, net.proj_out, video.x, video.timestep_embedding
-    )
+    runtimes = {
+        int(key): CorrectionRuntime(module, score_pairs, score_relations, profile=profile, collect=return_aux)
+        for key, module in corrections.items()
+    }
+    prediction, captures, block_indices = _run_tapped_blocks(net, args, plan, runtimes)
+    timings = [r.timings for r in runtimes.values() if r.timings]
     if not return_aux:
         return prediction
     before = torch.stack([value[0] for value in captures])
@@ -275,8 +340,12 @@ def forward_with_memory(
     score_relations: Tensor | None = None,
     return_aux: bool = False,
     disable_correction: bool = False,
+    utility_mode: str = "revision",
+    disable_utility: bool = False,
+    utility_override: Tensor | None = None,
+    utility_summary: str = "normal",
     profile: bool = False,
-) -> Tensor | tuple[Tensor, CorrectionAux]:
+) -> Tensor | tuple[Tensor, CorrectionAux | UtilityAux]:
     """Use pinned LTX preprocessing, native checkpointed blocks and the original output head."""
     prep = net.video_args_preprocessor
     args = prep.prepare(video, None)
@@ -312,6 +381,14 @@ def forward_with_memory(
     corrections = getattr(net, "hicod_corrections", None)
     if type(profile) is not bool:
         raise ValueError("profile must be boolean")
+    if getattr(net, "hicod_utilities", None) and not disable_utility:
+        if score_pairs is not None or score_relations is not None:
+            raise ValueError("Legacy matching is incompatible with utility")
+        return _run_utility_blocks(
+            net, args, plan, mem.kernel_sizes, utility_mode, utility_override, utility_summary, profile, return_aux
+        )
+    if utility_override is not None:
+        raise ValueError("A bias intervention requires an enabled utility predictor")
     enabled = not disable_correction and corrections is not None and bool(corrections)
     if score_pairs is not None and not enabled:
         raise ValueError("Sparse correction scores require an enabled correction module")
@@ -362,6 +439,10 @@ def predict_joint(
     score_relations: Tensor | None = None,
     return_aux: Literal[False] = False,
     disable_correction: bool = False,
+    utility_mode: str = "revision",
+    disable_utility: bool = False,
+    utility_override: Tensor | None = None,
+    utility_summary: str = "normal",
     profile: bool = False,
 ) -> Tensor: ...
 
@@ -380,8 +461,12 @@ def predict_joint(
     score_relations: Tensor | None = None,
     return_aux: bool,
     disable_correction: bool = False,
+    utility_mode: str = "revision",
+    disable_utility: bool = False,
+    utility_override: Tensor | None = None,
+    utility_summary: str = "normal",
     profile: bool = False,
-) -> Tensor | tuple[Tensor, CorrectionAux]: ...
+) -> Tensor | tuple[Tensor, CorrectionAux | UtilityAux]: ...
 
 
 def predict_joint(
@@ -397,8 +482,12 @@ def predict_joint(
     score_relations: Tensor | None = None,
     return_aux: bool = False,
     disable_correction: bool = False,
+    utility_mode: str = "revision",
+    disable_utility: bool = False,
+    utility_override: Tensor | None = None,
+    utility_summary: str = "normal",
     profile: bool = False,
-) -> Tensor | tuple[Tensor, CorrectionAux]:
+) -> Tensor | tuple[Tensor, CorrectionAux | UtilityAux]:
     """Predict [1,active_tokens,C] velocities, zero outside generated cells.
 
     The prompt-side AdaLN requires one explicit global sigma. It is not
@@ -426,9 +515,13 @@ def predict_joint(
             score_relations=score_relations,
             return_aux=return_aux,
             disable_correction=disable_correction,
+            utility_mode=utility_mode,
+            disable_utility=disable_utility,
+            utility_override=utility_override,
+            utility_summary=utility_summary,
             profile=profile,
         )
-    elif return_aux or score_pairs is not None:
+    elif return_aux or score_pairs is not None or utility_override is not None:
         raise ValueError("Correction diagnostics require nonempty Observation Memory")
     result = model(
         window.tokens,
