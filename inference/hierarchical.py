@@ -9,6 +9,15 @@ from torch import Tensor
 from hicod.denoising import step_active
 from hicod.dit import predict_joint, prepare_joint_input
 from hicod.memory import ObservationMemoryBank, build_observation_memory
+from hicod.schedule import (
+    active_ids,
+    birth_depth,
+    depth_bounds,
+    initial_depth,
+    linear_sigma_values,
+    schedule_end,
+    window_ranges,
+)
 from models.ltx import LTXVideo
 
 
@@ -38,32 +47,14 @@ class JointConfig:
             raise ValueError("prompt_sigma must be in [0, 1]")
 
 
-def initial_depth(num_frames: int, max_active: int) -> int:
-    """Smallest D with num_frames <= max_active * 2**D."""
-    if num_frames < 1 or max_active < 1:
-        raise ValueError("Frame counts must be positive")
-    return ((num_frames - 1) // max_active).bit_length()
-
-
 def linear_sigmas(
     step: int, end_step: int, birth_depths: Tensor, insertion_interval: int, denoising_steps: int
 ) -> Tensor:
     """Remaining fraction of each active's lifetime. No scheduler shift."""
-    lifetimes = birth_depths * insertion_interval + denoising_steps
-    return torch.full_like(lifetimes, end_step - step, dtype=torch.float32) / lifetimes
-
-
-def window_ranges(count: int, size: int, overlap: int) -> list[tuple[int, int]]:
-    """Half-open offsets in the ordered active array. Stop at the first covered tail."""
-    if count < 1 or size < 1 or not 0 <= 2 * overlap <= size:
-        raise ValueError("Expected positive count, size and 0 <= 2 * overlap <= size")
-    windows = []
-    for start in range(0, count, size - overlap):
-        end = min(start + size, count)
-        windows.append((start, end))
-        if end == count:
-            break
-    return windows
+    values = linear_sigma_values(
+        step, end_step, tuple(int(value) for value in birth_depths.tolist()), insertion_interval, denoising_steps
+    )
+    return torch.tensor(values, device=birth_depths.device, dtype=torch.float32)
 
 
 def window_weights(start: int, end: int, count: int, overlap: int) -> Tensor:
@@ -98,7 +89,7 @@ def denoise_joint(
     device = generator.device
     first = initial_depth(count, config.max_active_frames)
     interval, steps = config.insertion_interval, config.denoising_steps
-    end_step = first * interval + steps
+    end_step = schedule_end(first, interval, steps)
     window_calls = 0
     channels = bank.latent.shape[0]
     cells = bank.canvas_size[0] * bank.canvas_size[1]
@@ -108,14 +99,14 @@ def denoise_joint(
     y1, x1, y2, x2 = bank.box
     for depth in range(first, -1, -1):
         stride = 1 << depth
-        ids = tuple(range(0, count, stride))
+        ids = active_ids(count, depth)
         # The odd multiples are exactly the newly activated frames, including any tail.
         new = slice(0, count, stride) if depth == first else slice(stride, count, 2 * stride)
         births[new] = depth
         state[:, :, new].normal_(generator=generator)
         state[0, :, new, y1:y2, x1:x2] = bank.latent[:, new]
         active = state[:, :, ::stride]
-        birth_depths = births[::stride]
+        birth_depths = torch.tensor([birth_depth(i, first) for i in ids], dtype=torch.long)
         k = len(ids)
         # The global active set and all references are immutable until the next insertion.
         windows = []
@@ -128,8 +119,7 @@ def denoise_joint(
         if not (weight_sum > 0).all():
             raise RuntimeError("Incomplete active window coverage")
         divisor = weight_sum.to(device).view(-1, 1, 1)
-        start_step = (first - depth) * interval
-        stop_step = start_step + interval if depth else end_step
+        start_step, stop_step = depth_bounds(first, depth, interval, steps)
         sigmas = linear_sigmas(start_step, end_step, birth_depths, interval, steps)
         for step in range(start_step, stop_step):
             next_sigmas = linear_sigmas(step + 1, end_step, birth_depths, interval, steps)

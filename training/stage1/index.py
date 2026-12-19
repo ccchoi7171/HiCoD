@@ -44,6 +44,13 @@ class Sample:
     frames: int | None
     stamps: tuple[_Stamp, ...] = field(default=(), repr=False)
 
+    def snapshot(self) -> tuple[tuple[str, int, int], ...]:
+        """Persist relative names, sizes and mtimes. Inodes and ctimes belong to the live host."""
+        return tuple(
+            (getattr(self, role).relative_to(_ROOT).as_posix(), size, mtime)
+            for role, (size, mtime, _, _) in zip(_FILES, self.stamps, strict=True)
+        )
+
     def assert_unchanged(self) -> None:
         """Check only this quartet at read time, without re-indexing or reading payloads."""
         for role, stamp in zip(_FILES, self.stamps, strict=True):
@@ -84,6 +91,10 @@ def _inspect(path: Path) -> _Stamp | None:
         return None
 
 
+def _temporary(name: str) -> bool:
+    return name.startswith(".") or bool(re.search(r"\.(?:tmp|temp|part|partial|incomplete)(\.|$)", name))
+
+
 def _scan(
     directory: Path, suffix: str, pool: ThreadPoolExecutor, selected: set[str] | None
 ) -> tuple[dict, set[str], dict]:
@@ -92,13 +103,13 @@ def _scan(
     ids: set[str] = set()
     paths = []
     if selected is None and not directory.is_dir():
-        errors["invalid"].add(str(directory))
+        errors["invalid"].add(directory.relative_to(_ROOT).as_posix())
         return {}, set(), errors
     entries = directory.iterdir() if selected is None else (directory / (sid + suffix) for sid in sorted(selected))
     for path in entries:
         if path.name == ".gitkeep":
             continue
-        if path.name.startswith(".") or re.search(r"\.(?:tmp|temp|part|partial|incomplete)(\.|$)", path.name):
+        if _temporary(path.name):
             errors["temporary"].add(path.name)
             continue
         if path.suffix.lower() == suffix:
@@ -155,11 +166,21 @@ def _groups(rows: dict[_Key, dict]) -> tuple[dict[_Key, str], Counter]:
     for key in sorted(rows):
         subset, sid = key
         row = rows[key]
+        # The production filenames carry the source even when the preparation tree is absent.
+        pattern = r"([\w-]{11})_\d+_\d+to\d+" if subset == "121f" else r"([\w-]{11})_\d+_\d+"
+        match = re.fullmatch(pattern, sid)
+        source = row.get("source") or row.get("dataset")
+        if not source and match:
+            source = "OpenVidHD" if subset == "121f" else "Sekai2"
+        if (
+            not source
+            and subset == "121f"
+            and re.fullmatch(r"[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}", sid, re.IGNORECASE)
+        ):
+            source = "SpatialVID-HQ"
+        row["source"] = source or subset
         label = row.get("group") or row.get("source_video_id") or row.get("source_group_id") or row.get("source_id")
         if not label:
-            # OpenVid clips end in _shot_starttoend. Sekai2 ends in _start_end.
-            pattern = r"([\w-]{11})_\d+_\d+to\d+" if subset == "121f" else r"([\w-]{11})_\d+_\d+"
-            match = re.fullmatch(pattern, sid)
             label = match[1] if match else f"{subset}/{sid}"
             if not match:
                 fallback[row["source"]] += 1
@@ -172,7 +193,7 @@ def _groups(rows: dict[_Key, dict]) -> tuple[dict[_Key, str], Counter]:
     return {key: root(label) for key, label in labels.items()}, fallback
 
 
-def _assign(data: dict, seed: int, rows: dict, groups: dict) -> dict[str, str]:
+def _assign(data: dict, seed: int, rows: dict, groups: dict, *, stratify: bool) -> dict[str, str]:
     fraction = data.get("validation_fraction", 0.01)
     if not 0 <= fraction < 1:
         raise ValueError("validation_fraction must be in [0, 1)")
@@ -189,7 +210,7 @@ def _assign(data: dict, seed: int, rows: dict, groups: dict) -> dict[str, str]:
                 if assignments.setdefault(group, split) != split:
                     raise ValueError(f"{name}: source group {group} occurs in validation and test")
     if not data.get("validation_ids") and fraction:
-        if not data.get("manifest"):
+        if not stratify:
             # Without a complete source catalog, a growing directory must not reshuffle existing groups.
             for group in set(groups.values()) - assignments.keys():
                 score = hashlib.sha256(f"{seed}/{group}".encode()).digest()[:8]
@@ -224,17 +245,28 @@ def build_index(
         raise ValueError("staging is for explicit partial verification only")
     data = cfg.get("data", {})
     expected = data.get("expected", _EXPECTED)
-    if selected is not None and (not partial or not data.get("manifest")):
-        raise ValueError("selected samples require partial verification and a full manifest")
-    rows = _metadata(data["manifest"]) if data.get("manifest") else {}
+    manifest = data.get("manifest")
+    if staging and not manifest:
+        manifest = Path(data.get("staging_root", "cache/caption768-v1")) / "job/inventory.jsonl"
+    rows = _metadata(manifest) if manifest else {}
     selection: dict[str, set[str]] = defaultdict(set)
     if selected is not None:
+        if not partial:
+            raise ValueError("selected samples require partial verification")
         if not selected or len(set(selected)) != len(selected):
             raise ValueError("selected must contain unique subset/id keys")
+        if not manifest:
+            # A named probe still needs the full population to determine its split.
+            # List names only. The scan below stats just the requested quartets.
+            for subset in _EXPECTED:
+                for role, directory in _paths(data, subset, staging).items():
+                    for path in directory.glob("*" + _FILES[role][2]):
+                        if not _temporary(path.name):
+                            rows[subset, path.stem] = {}
         for name in selected:
             subset, _, sid = name.partition("/")
             if (subset, sid) not in rows:
-                raise ValueError(f"unknown selected ID {name} in manifest")
+                raise ValueError(f"unknown selected ID {name} in source catalog")
             selection[subset].add(sid)
     problems: list[str] = []
     counts: dict[str, dict] = {}
@@ -248,17 +280,22 @@ def build_index(
             for role, directory in paths.items():
                 files[role], present[role], errors[role] = _scan(directory, _FILES[role][2], pool, chosen)
                 if chosen is not None and (bad := chosen - files[role].keys()):
-                    raise ValueError(f"{subset}/{min(bad)}: selected {role} is missing, empty or invalid")
-            if not data.get("manifest"):
+                    raise ValueError(
+                        f"{subset}/{min(bad)}: selected {role} is missing, empty or invalid "
+                        f"(manifest: {manifest or 'inferred from filenames'})"
+                    )
+            if not manifest and chosen is None:
                 for sid in set().union(*present.values()):
                     rows[subset, sid] = {}
             catalog = {sid for s, sid in rows if s == subset}
             ids = catalog if chosen is None else chosen
             usable = ids.intersection(*(set(f) for f in files.values()))
+            # A completely absent quartet has no discoverable ID without a manifest.
+            unlisted = max(0, expected[subset] - len(catalog)) if expected is not None and chosen is None else 0
             audit: dict = {
                 "inventory": len(catalog),
                 "complete": len(usable),
-                "pending": len(ids - usable),
+                "pending": len(ids - usable) + unlisted,
                 "files": {role: len(f) for role, f in present.items()},
             }
             if chosen is not None:
@@ -272,7 +309,7 @@ def build_index(
                     audit.setdefault(cause, {})[role] = len(names)
                     if names:
                         problems.append(f"{subset}/{role}: {cause} {len(names)}, e.g. {sorted(names)[:3]}")
-            digest.update(str(paths).encode())
+                audit["missing"][role] += unlisted
             for sid in usable:
                 paths_for_id = [directory / (sid + _FILES[r][2]) for r, directory in paths.items()]
                 complete[subset, sid] = (paths_for_id, tuple(files[r][sid] for r in paths))
@@ -282,10 +319,10 @@ def build_index(
             if key not in rows or not row.get("group"):
                 raise ValueError(f"{override}: expected a known ID and group for {key}")
             rows[key].update(row)
-    for (subset, _), row in rows.items():
-        row["source"] = row.get("source") or row.get("dataset") or subset
     groups, fallback = _groups(rows)
-    assignments = _assign(data, cfg.get("seed", 1729), rows, groups)
+    full = expected is not None and all(counts[s]["inventory"] == expected[s] for s in _EXPECTED)
+    stratify = bool(manifest) or (full and all(row["source"] != s for (s, _), row in rows.items()))
+    assignments = _assign(data, cfg.get("seed", 1729), rows, groups, stratify=stratify)
     members, samples = [], []
     splits = {s: {"train": 0, "validation": 0, "test": 0} for s in _EXPECTED}
     usable_splits = {s: d.copy() for s, d in splits.items()}
@@ -298,18 +335,22 @@ def build_index(
         members.append([subset, sid, group, split])
         splits[subset][split] += 1
         sources[source][split] += 1
-        digest.update(json.dumps((members[-1], row), sort_keys=True).encode())
+        # Ignore preparation-host paths. Only identity, split and relevant metadata travel.
+        frames = row.get("num_frames", 121 if subset == "121f" else None)
+        hashes = [row.get(name) for name in ("rgb_sha256", "gt_sha256", "pixel_md5")]
+        digest.update(json.dumps((members[-1], source, frames, hashes)).encode())
         if key in complete:
             paths_for_id, stamps = complete[key]
-            frames = row.get("num_frames", 121 if subset == "121f" else None)
             video, caption, latent, condition = paths_for_id
-            samples.append(Sample(subset, sid, source, group, split, video, caption, latent, condition, frames, stamps))
-            digest.update(str(stamps).encode())
+            sample = Sample(subset, sid, source, group, split, video, caption, latent, condition, frames, stamps)
+            samples.append(sample)
+            digest.update(json.dumps(sample.snapshot()).encode())
             usable_splits[subset][split] += 1
     if not rows:
         problems.append("no source IDs found")
     if problems and not partial:
-        raise ValueError("Stage 1 inventory incomplete: " + " | ".join(problems))
+        stage = "Stage 2" if cfg.get("stage") == "stage2" else "Stage 1"
+        raise ValueError(f"{stage} inventory incomplete: " + " | ".join(problems))
     return samples, {
         "fingerprint": digest.hexdigest(),
         "staging": staging,

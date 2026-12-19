@@ -22,15 +22,27 @@ def training_pair(
     active_only: bool = False,
 ) -> tuple[JointInput, Tensor]:
     """Mix each active frame at its own sigma and mask the velocity target to generated cells."""
-    if gt.shape != (bank.latent.shape[0], bank.latent.shape[1], *bank.canvas_size) or not gt.is_floating_point():
-        raise ValueError("Expected GT latents aligned to the observation bank")
+    if (
+        gt.ndim != 4
+        or gt.shape[0] != bank.latent.shape[0]
+        or gt.shape[-2:] != bank.canvas_size
+        or not gt.is_floating_point()
+    ):
+        raise ValueError("Expected floating GT latents on the observation canvas")
     if not active_only and (not ids or any(type(i) is not int or not 0 <= i < bank.num_frames for i in ids)):
         raise ValueError("Invalid active frame indices")
     if not noise.is_floating_point():
         raise ValueError("Expected floating point noise")
     # Packed Stage 1 inputs already follow the selected original IDs. Keep
     # those IDs for positions even when there is no dense timeline in memory.
-    selected = gt if active_only else gt.index_select(1, torch.tensor(ids, device=gt.device))
+    if active_only:
+        if gt.shape[1] != len(ids):
+            raise ValueError("Packed GT must contain exactly the requested active IDs")
+        selected = gt
+    else:
+        if gt.shape[1] < bank.num_frames:
+            raise ValueError("Dense GT does not cover the original observation timeline")
+        selected = gt.index_select(1, torch.tensor(ids, device=gt.device))
     clean = selected.unsqueeze(0).to(noise)
     if clean.shape != noise.shape or sigmas.shape != (len(ids),):
         raise ValueError("Expected one noise frame and one sigma per active frame")

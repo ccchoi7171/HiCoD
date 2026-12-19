@@ -29,13 +29,20 @@ def timestamp(device: torch.device, profile: bool) -> float:
     return time.perf_counter()
 
 
+def _frame_count(sample: Sample) -> int:
+    if sample.frames is not None:
+        return sample.frames
+    with av.open(str(sample.video)) as container:
+        frames = container.streams.video[0].frames
+    if frames < 1:
+        raise ValueError(f"{sample.subset}/{sample.id}: missing RGB frame count")
+    return frames
+
+
 def _read_gt(sample: Sample) -> tuple[Tensor, int, int]:
     record = torch.load(sample.latent, mmap=True, weights_only=True, map_location="cpu")
     gt = record.get("latents") if isinstance(record, dict) else None
-    frames = sample.frames
-    if frames is None:
-        with av.open(str(sample.video)) as container:
-            frames = container.streams.video[0].frames
+    frames = _frame_count(sample)
     valid = 1 + (frames - 1) // STRIDE
     if (
         not isinstance(gt, Tensor)
@@ -79,13 +86,14 @@ def inspect_contents(samples: list[Sample], cfg: dict, *, selected: bool) -> lis
             probes.extend(rows)
             continue
         probes.extend(rows[:5])
-        known = [s for s in rows if s.frames is not None]
-        if subset == "longvideos" and known:
-            known.sort(key=lambda s: s.frames or 0)
-            probes.extend((known[0], known[-1]))
+        if subset == "longvideos" and len(rows) > 5:
+            # Without a catalog, only MP4 headers are needed to find the length boundaries.
+            lengths = {s: _frame_count(s) for s in rows}
+            rows.sort(key=lengths.__getitem__)
+            probes.extend((rows[0], rows[-1]))
             for candidate in (
-                next((s for s in known if s.frames == 2880), None),
-                next((s for s in known if ((s.frames or 0) - 1) % STRIDE == 0), None),
+                next((s for s in rows if lengths[s] == 2880), None),
+                next((s for s in rows if (lengths[s] - 1) % STRIDE == 0), None),
             ):
                 if candidate is not None:
                     probes.append(candidate)

@@ -151,6 +151,9 @@ def run(config: dict[str, Any], *, input_path: Path, checkpoint: Path | None, ou
     root = project_path(".")
     checkpoint_value = None if checkpoint is None else checkpoint.relative_to(root)
     model.load_transformer(adapter_path=checkpoint_value)
+    spec = getattr(model, "stage2_spec", None)
+    if spec and (joint is None or spec["hierarchical"] != config["hierarchical"]):
+        raise ValueError("Use hierarchical inference with this Stage 2 checkpoint's training schedule")
     counts: dict[str, int] = {}
     if joint is None:
         steps = int(config["denoising_steps"])
@@ -192,6 +195,7 @@ def run(config: dict[str, Any], *, input_path: Path, checkpoint: Path | None, ou
     elapsed = time.perf_counter() - started
     paths = {
         "input": str(input_path.relative_to(root)),
+        **({"stage2": spec} if spec else {}),
         "checkpoint": None if checkpoint is None else str(checkpoint.relative_to(root)),
         "output": str(output_path.relative_to(root)),
     }

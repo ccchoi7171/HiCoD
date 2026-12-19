@@ -27,6 +27,21 @@ and 9,216 active tokens for the complete clip. The loader checks the RGB
 size, GT tensor and latent metadata against this grid. Use GT encoded
 from the matching RGB source. Incompatible spatial caches are rejected.
 
+## Moving a checkout
+
+Paths in YAML, CLI options and saved run records start at the directory
+containing `train.py`. Keep both `121f` and `longvideos` under each of the
+four roots above. Copy these directories and the three model files listed in
+[model setup](../README.md#model-setup) alongside the code. Git excludes these
+local files. Both HiCoD stages can train from this layout without the caption preparation
+tree, an external NAS mount or a separate inventory file.
+
+For a resumed run, also copy its output directory, preserving file sizes and
+modification times (for example with `rsync -a`). Keep the project-relative
+layout unchanged. Recreate the Python environment, then run
+`python train.py --stage stage1 --check-data` from the new root. When invoking
+the script from another directory, only the path to the script itself changes.
+
 ## Dynamic observation encoding
 
 The shared sampler uses the `spatial_mask` section of the selected configuration. Directions describe the generated sides of the canvas.
@@ -139,31 +154,34 @@ run without model weights. A dry run checks one training sample per available
 subset by default, runs backward, clears gradients and exits without creating
 an optimizer. Verification does not write experiment files.
 
-During migration, add `--allow-partial` to a check, dry run or validation
-to restrict inputs to complete quartets. Add `--staging` to explicitly
-read the separate preparation tree. For fast partial verification,
-repeat `--sample SUBSET/ID` to check only the named files against the full
-catalog. Dry runs and validation require train and validation IDs respectively.
-The content audit excludes test IDs. Training rejects all
-three switches. The default expects 20,000 Short and 3,000 Long IDs.
+Stage 1 discovers IDs from the union of the configured filenames and checks
+all four artifacts for each ID. It expects 20,000 Short and 3,000 Long IDs.
+OpenVidHD and Sekai2 filenames include the original video ID. Short UUIDs
+identify SpatialVID-HQ clips. Their original video groups may be unknown.
+Long frame counts come from MP4 headers when absent from metadata.
 
-The read-only JSONL `data.manifest` lists the complete population in advance.
-It supplies split, sample ID, source, frame count and available hashes. Its
-media paths do not choose training files. Keep this catalog available or
-configure an equivalent project-relative copy. The optional `data.groups`
-JSONL accepts `subset`, `id`, `group` and an optional `source` per override.
-Group ID and exact hash matches join related samples across subsets before
-splitting. The catalog's OpenVidHD and Sekai2 IDs include the source prefix.
-SpatialVID-HQ UUIDs only identify clips. Exact hashes cannot identify every
-other clip from the same source. Supply the missing group IDs when available.
+During migration, add `--allow-partial` to inspect complete quartets. Only
+`--staging` selects the preparation layout and its `job/inventory.jsonl`.
+Repeat `--sample SUBSET/ID` to check named files while using the full ID list
+for splitting. Dry runs and validation require train and validation IDs
+respectively. The audit skips test payloads. Training rejects all three flags.
+
+Set `data.manifest` to an optional project-relative JSONL for a fixed
+population during a partial transfer. This supplies subset, ID, source,
+frame counts and available hashes. Its media paths never choose files.
+The optional `data.groups` JSONL accepts `subset`, `id`, `group` and an
+optional `source` per override. Source groups and matching hashes, when
+supplied, join related clips before splitting.
 
 The fixed seed selects about 1% per source for validation. To use an existing
 holdout, set `validation_ids` or `test_ids` to a text file containing one
 `subset/id` per line. Entire groups follow each holdout ID. Test data stays
 out of training and validation. The current separate legacy RGB holdouts lack
 the other three artifacts. Use the 768px split for comparable FM scores.
-Without a manifest, source grouping has less information and a stable hash
-threshold approximates the validation fraction.
+With the full set of recognized filenames, the default split matches the
+preparation catalog. For incomplete or unknown file populations without a
+manifest, a hash threshold gives a provisional validation split. A fully
+missing quartet can only be counted from the expected totals in that case.
 
 #### One draw
 
@@ -233,9 +251,11 @@ per epoch and records best and last. Optional early stopping monitors
 Keep each `best` or `last` adapter with its matching `.pt` to resume. The state
 contains AdamW, the constant scheduler, no BF16 scaler, step, zero-based
 epoch, next sample, RNG state, validation history and configuration/index
-fingerprints. `split.json` lists subset, ID, group and split. File size,
-mtime, ctime and inode changes invalidate the snapshot. An exclusive advisory
-lock protects each output directory while its training process is running. `train.jsonl` contains draw details, timings
+fingerprints. `split.json` lists subset, ID, group and split. Resume and
+validation compare project-relative filenames, sizes and modification times.
+During an active run the loader also checks ctime and inode before reading
+each quartet. An exclusive advisory lock protects the output directory.
+`train.jsonl` contains draw details, timings
 and peak allocated GPU memory at the configured logging interval. Inference
 and Stage 2 only need the adapter.
 
@@ -265,50 +285,12 @@ without CFG, memory, hierarchical insertion or pixel decoding.
 
 ### Stage 2
 
-Start with a fresh model and the Stage 1 LoRA. The shared LTX loader checks
-the adapter keys and LoRA configuration. Create a fresh optimizer after loading
-these weights. Stage 1 optimizer state, step and random state stay in Stage 1.
+See the [Stage 2 guide](stage2.md) for the schedule, pilot settings, verified
+entry points and checkpoint contract. Both stages use the same quartet index,
+source split, crop encoder and generated-region flow objective. Stage 2 also
+samples an inference step, packs the observed neighbours of each Active and
+supervises sparse attention margins inside the same DiT call.
 
-```python
-from models.ltx import LTXVideo
-from training.data import CachedDataset
-from training.stage2 import long_clip
-from training.stage2.sampling import sample_stage2
-
-model = LTXVideo()
-net = long_clip.load_adapter(model, stage1_adapter=stage1_path)
-dataset = CachedDataset("longvideos")
-layout = sample_stage2(valid_latent_count, rng)
-item = dataset.load_clip(epoch, index, draw, layout=layout)
-window, target = long_clip.prepare_pair(model, item, layout, sigmas, noise)
-```
-
-Pass a seeded `random.Random` and count only complete causal groups for
-`valid_latent_count`. The bank starts at L0 and reaches through the right
-memory flank. Long prefixes are encoded in bounded chunks with causal overlap.
-The layout's half-interval controls memory selection on the original timeline.
-
-For a Stage 2 restart, select `long_clip.load_adapter(model, resume=stage2_path)`
-instead. After creating the optimizer, call
-`training.trainer.resume(project_path(stage2_path), optimizer, model.device, data_spec)`
-with the matching Stage 2 state. The adapter loader requires exactly one source.
-The caller supplies the stage-specific data specification and manages the loop.
-
-### Shared prediction and loss
-
-The Stage 2 example assumes caller-provided sample indices and tensors.
-For K active frames in the requested order, supply sigmas of shape `[K]`
-and noise of shape `[1,C,K,H,W]`. The target contains active tokens only.
-
-```python
-from hicod.dit import predict_joint
-from training.objective import joint_loss, training_context
-
-context, mask = training_context(model, item["conditions"], drop_caption=drop_caption, empty_prompt=empty_prompt)
-velocity = predict_joint(model, window, context, mask, prompt_sigma=prompt_sigma)
-loss = joint_loss(window, velocity, target)
-```
-
-Cache the full `model.encode_text("")` pair for empty prompts. The prompt
-AdaLN uses the caller's video-level `prompt_sigma`. Observed cells and memory
-tokens never receive direct prediction loss.
+`training.stage2.long_clip.prepare_pair` and `sample_stage2` remain available
+for legacy prefix callers. The training runner uses `epoch_plans`, `read_draw`
+and `prepare` on original video IDs.

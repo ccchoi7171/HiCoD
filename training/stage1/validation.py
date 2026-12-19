@@ -40,7 +40,7 @@ def validation_spec(cfg: dict, samples: list[Sample]) -> dict:
     digest.update(project_path(cfg["base_config"]).read_bytes())
     members = {}
     for sample in samples:
-        data = (sample.group, sample.source, sample.frames, sample.stamps)
+        data = (sample.group, sample.source, sample.frames, sample.snapshot())
         members[f"{sample.subset}/{sample.id}"] = hashlib.sha256(json.dumps(data).encode()).hexdigest()
     return {"policy": digest.hexdigest(), "members": members}
 

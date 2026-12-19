@@ -12,7 +12,7 @@ also supply observations from other times through shared memory.
 | Hierarchical video outpainting | [infer.py](infer.py) with `--pipeline hierarchical` | Inference pipeline |
 | LTX outpainting baseline | [infer.py](infer.py) or [train.py](train.py) | Inference and single-device LoRA training |
 | HiCoD Stage 1 | [train.py](train.py) with `--stage stage1` | Sparse Short + Long joint LoRA training and fixed validation |
-| HiCoD Stage 2 | [Long clips](training/stage2/long_clip.py) | Training inputs, observation memory and Stage 1 adapter initialization |
+| HiCoD Stage 2 | [train.py](train.py) with `--stage stage2` | Schedule-aligned joint training, observation-guided attention correction and fixed validation |
 
 ## Model setup
 
@@ -67,14 +67,24 @@ python train.py --config configs/train.yaml
 ```
 
 Changing `--dataset` switches the baseline source clips.
-[Stage 1](docs/training.md#stage-1) uses both subsets. Check the source
-catalog in [stage1.yaml](configs/stage1.yaml) and verify the data before
-starting a run. These checks make no optimizer updates.
+[Stage 1](docs/training.md#stage-1) uses both subsets. Its default
+[configuration](configs/stage1.yaml) reads the four directories above
+directly. When [moving a checkout](docs/training.md#moving-a-checkout),
+verify the data before starting a run. These checks make no optimizer updates.
 
 ```bash
 python train.py --stage stage1 --check-data
 python train.py --stage stage1 --simulate 35000
 python train.py --stage stage1 --dry-run
+```
+
+[Stage 2](docs/stage2.md) uses the same data and a trained Stage 1 adapter.
+Review the pilot values in [stage2.yaml](configs/stage2.yaml) before training.
+
+```bash
+python train.py --stage stage2 --check-data
+python train.py --stage stage2 --simulate 35000
+python train.py --stage stage2 --dry-run --stage1-adapter "${STAGE1_ADAPTER:?}"
 ```
 
 ## Code map
@@ -83,10 +93,10 @@ python train.py --stage stage1 --dry-run
 | --- | --- |
 | [models/](models/) | Upstream LTX integration and local pretrained weights |
 | [hicod/](hicod/) | Shared [memory](hicod/memory.py), [DiT](hicod/dit.py), [attention](hicod/attention.py) and [denoising](hicod/denoising.py) |
-| [training/](training/) | RGB crops, masks, training objectives, Stage 1 and baseline training |
+| [training/](training/) | RGB crops, masks, training objectives, baseline and both HiCoD stages |
 | [inference/](inference/) | Video I/O, baseline sampler and hierarchical schedule |
 | [configs/](configs/) | Backbone and run settings |
 
-All media, weights and run paths are repository-relative. Tests and temporary
-experiments live outside this repository. See the [migration notes](docs/architecture.md#migration)
+All media, weights and run paths are repository-relative. Keep test outputs and temporary
+experiments outside this repository. See the [migration notes](docs/architecture.md#migration)
 for older imports and commands.

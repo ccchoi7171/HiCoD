@@ -57,6 +57,7 @@ def _decode_interval(
     crop = np.empty((stop - first, bottom - y, right - x, 3), dtype=np.uint8)
     next_frame = first
     for frame in container.decode(video=0):
+        metadata["decoded_frames"] = metadata.get("decoded_frames", 0) + 1
         if frame.pts is None:
             raise ValueError(f"{path.name}: missing frame timestamp")
         index = (frame.pts - origin) * stream.time_base * 24
@@ -119,6 +120,7 @@ def encode_active_crops(model: LTXVideo, crops: list[ActiveCrop], metadata: dict
     if tuple(metadata["bbox_pixel"]) != (x * w, y * h, right * w, bottom * h):
         raise ValueError(f"{metadata['sample_id']}: observed pixels and latent box do not align")
     selected: list[Tensor] = []
+    vae_frames = 0
     for pixels, origin, ids in crops:
         if not ids or origin != max(0, ids[0] - HISTORY) or len(pixels) != (ids[-1] - origin) * STRIDE + 1:
             raise ValueError(f"{metadata['sample_id']}: active RGB and latent time range do not match")
@@ -129,6 +131,7 @@ def encode_active_crops(model: LTXVideo, crops: list[ActiveCrop], metadata: dict
             first = max(0, ids[start] - HISTORY)
             end = bisect_left(ids, first + HISTORY + CLIP_LATENTS, lo=start)
             span = pixels[(first - origin) * STRIDE : (ids[end - 1] - origin) * STRIDE + 1]
+            vae_frames += len(span)
             bank = ObservationMemoryBank.from_video(
                 model,
                 span.to(model.device, non_blocking=True),
@@ -142,6 +145,7 @@ def encode_active_crops(model: LTXVideo, crops: list[ActiveCrop], metadata: dict
     observed = torch.stack(selected, dim=1)
     if not torch.isfinite(observed).all():
         raise ValueError(f"{metadata['sample_id']}: nonfinite active observations")
+    metadata["vae_input_frames"] = vae_frames
     metadata["latent_shape"] = list(observed.shape)
     return observed
 

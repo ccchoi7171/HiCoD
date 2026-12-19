@@ -1,1 +1,1 @@
-"""Long clips with observation memory and Stage 1 adapter initialization."""
+"""Schedule-aligned joint denoising and observation-guided attention correction."""

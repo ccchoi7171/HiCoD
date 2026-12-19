@@ -4,11 +4,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from functools import cached_property
+from typing import TYPE_CHECKING
 
 import torch
 import torch.nn.functional as F
 from ltx_core.model.transformer.rope import LTXRopeType, apply_rotary_emb
 from torch import Tensor
+
+if TYPE_CHECKING:
+    from hicod.correction import CorrectionRuntime
 
 Span = tuple[int, int]
 RoPE = tuple[Tensor, Tensor]
@@ -25,6 +29,9 @@ class JointAttention:
     reference_map: dict[int, tuple[Span, ...]]
     rope_type: LTXRopeType
     backend: str = "sdpa"
+    generation_mask: Tensor | None = None
+    active_sigmas: Tensor | None = None
+    correction: CorrectionRuntime | None = None
 
     @cached_property
     def rows(self) -> tuple[tuple[Span, tuple[Span, ...]], ...]:

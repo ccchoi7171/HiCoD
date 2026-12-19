@@ -95,7 +95,12 @@ def _inputs(draws: list[tuple[Sample, int]], cfg: dict, epoch: int) -> Iterator[
             error.add_note(f"Stage 1 sample {sample.subset}/{sample.id}, epoch {epoch}, repeat {repeat}")
             raise
 
-    if not cfg["cpu_prefetch"] or len(draws) < 2:
+    yield from prefetch(draws, load, cfg["cpu_prefetch"])
+
+
+def prefetch(draws, load, enabled: bool) -> Iterator:
+    """Read at most one extra draw without advancing a sampler or a checkpoint cursor."""
+    if not enabled or len(draws) < 2:
         yield from map(load, draws)
         return
     with ThreadPoolExecutor(max_workers=1) as reader:
@@ -200,7 +205,12 @@ def _train(cfg, model, params, empty_prompt, training, held_out, report, output)
         path = output / f"{name}.safetensors"
         save_checkpoint(path, model, optimizer, step, model.device, data_spec, stage_state=state)
         _record(
-            log, event="checkpoint", path=str(path), step=step, epoch=state["epoch"], next_sample=state["next_sample"]
+            log,
+            event="checkpoint",
+            path=path.relative_to(project_path(".")).as_posix(),
+            step=step,
+            epoch=state["epoch"],
+            next_sample=state["next_sample"],
         )
 
     for epoch in range(state["epoch"], cfg["epochs"]):
@@ -250,21 +260,21 @@ def _train(cfg, model, params, empty_prompt, training, held_out, report, output)
 
 
 @contextmanager
-def _claim(output: Path, adapter: str | None) -> Iterator[None]:
+def _claim(output: Path, adapter: str | None, *, stage: str = "stage1") -> Iterator[None]:
     """Exclude concurrent writers, including two resumes of the same run."""
     if torch.distributed.is_initialized() or int(os.environ.get("WORLD_SIZE", "1")) > 1:
-        raise ValueError("Stage 1 uses one training process")
+        raise ValueError(f"{stage} uses one training process")
     if not output.is_relative_to(project_path("outputs")) or output == project_path("outputs"):
         raise ValueError("Choose a dedicated subdirectory of outputs/")
     output.mkdir(parents=True, exist_ok=True)
-    lock = output / ".stage1.lock"
+    lock = output / f".{stage}.lock"
     with lock.open("a") as owner:
         try:
             fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
-            raise ValueError(f"Stage 1 output is already in use: {output}") from exc
+            raise ValueError(f"{stage} output is already in use: {output}") from exc
         if any(p != lock for p in output.iterdir()) and (not adapter or project_path(adapter).parent != output):
-            raise ValueError("Use an empty Stage 1 output directory or resume its matching checkpoint")
+            raise ValueError(f"Use an empty {stage} output directory or resume its matching checkpoint")
         yield
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Sequence
 from functools import cached_property
 from pathlib import Path
@@ -94,6 +95,43 @@ def adapter_weights(net: nn.Module) -> dict[str, Tensor]:
     }
 
 
+def stage2_metadata(metadata: dict[str, str]) -> dict | None:
+    """Read the portable Stage 2 contract before building a multi-billion parameter model."""
+    if "hicod_stage2" not in metadata:
+        return None
+    spec = json.loads(metadata["hicod_stage2"])
+    if (
+        not isinstance(spec, dict)
+        or spec.get("version") != 1
+        or not all(isinstance(spec.get(key), dict) for key in ("correction", "hierarchical", "base", "loss"))
+        or "hicod_lora" not in metadata
+    ):
+        raise ValueError("Invalid or unsupported HiCoD Stage 2 adapter")
+    return spec
+
+
+def _restore_correction(base: nn.Module, config: dict, weights: dict[str, Tensor], trainable: bool) -> None:
+    from hicod.correction import install_corrections
+
+    if not config["enabled"]:
+        if weights:
+            raise ValueError("Disabled correction has unexpected weights")
+        return
+    modules = install_corrections(base, config)
+    expected = modules.state_dict()
+    if (
+        not expected
+        or weights.keys() != expected.keys()
+        or any(
+            value.shape != expected[key].shape or value.dtype != expected[key].dtype or not torch.isfinite(value).all()
+            for key, value in weights.items()
+        )
+    ):
+        raise ValueError("Stage 2 correction weights are missing, unexpected or invalid")
+    modules.load_state_dict(weights, strict=True)
+    modules.requires_grad_(trainable)
+
+
 class LTXVideo(nn.Module):
     """Load components on demand. Call load_transformer() before collecting parameters."""
 
@@ -109,6 +147,8 @@ class LTXVideo(nn.Module):
         super().__init__()
         settings = yaml.safe_load(project_path(config).read_text())
         cfg = settings["model"]
+        self.base_identity = {k: cfg[k] for k in ("backbone", "revision", "patch_size", "model_path") if k in cfg}
+        self.stage2_spec: dict | None = None
         self._strategy = settings.get("training_strategy", {})
         self.model_path = project_path(cfg["model_path"])
         self.vae_path = project_path(cfg["video_vae_path"])
@@ -173,6 +213,7 @@ class LTXVideo(nn.Module):
             raise ValueError("Choose either a new trainable adapter or fused weights")
 
         strategy = None
+        spec = None
         if train_lora or adapter_path is not None:
             from ltx_trainer.training_strategies.flexible import FlexibleStrategy
 
@@ -183,6 +224,9 @@ class LTXVideo(nn.Module):
 
                 with safe_open(project_path(adapter_path), framework="pt") as f:
                     metadata = f.metadata() or {}
+                spec = stage2_metadata(metadata)
+                if spec and spec["base"] != self.base_identity:
+                    raise ValueError("Stage 2 checkpoint requires the same base model")
                 if "hicod_lora" in metadata:
                     saved = LoraConfig.model_validate_json(metadata["hicod_lora"])
                     if train_lora and saved != cfg.lora:
@@ -212,6 +256,14 @@ class LTXVideo(nn.Module):
                 from safetensors.torch import load_file
 
                 weights = load_file(project_path(adapter_path))
+                if spec:
+                    correction = {
+                        key.removeprefix("correction."): weights.pop(key)
+                        for key in list(weights)
+                        if key.startswith("correction.")
+                    }
+                    _restore_correction(base, spec["correction"], correction, train_lora)
+                    self.stage2_spec = spec
                 if weights.keys() != adapter_weights(self.transformer).keys():
                     raise ValueError("LoRA keys do not match the video Transformer")
                 state = {k.removeprefix("diffusion_model."): v for k, v in weights.items()}
@@ -228,6 +280,7 @@ class LTXVideo(nn.Module):
     def release_transformer(self) -> None:
         """Make room for the VAE decoder after the last prediction."""
         self.transformer = None
+        self.stage2_spec = None
         cleanup_accelerator_memory(self.device)
 
     def release_auxiliaries(self) -> None:

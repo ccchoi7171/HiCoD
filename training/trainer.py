@@ -117,8 +117,17 @@ def save_checkpoint(
     lora = model.strategy_config.lora
     assert lora is not None
     weights = {k: v.contiguous().cpu() for k, v in adapter_weights(model.load_transformer()).items()}
+    stage2 = data_spec.get("stage") == "stage2"
+    if stage2:
+        if not model.stage2_spec:
+            raise ValueError("Missing Stage 2 checkpoint specification")
+        if model.stage2_spec["correction"]["enabled"]:
+            modules = model.load_transformer().get_base_model().hicod_corrections
+            if not modules:
+                raise ValueError("Cannot save an incomplete Stage 2 correction")
+            weights.update({"correction." + k: v.contiguous().cpu() for k, v in modules.state_dict().items()})
     if not all(torch.isfinite(t).all() for t in weights.values()):
-        raise FloatingPointError("Non-finite LoRA weights")
+        raise FloatingPointError("Non-finite adapter weights")
     metadata = {"hicod_lora": lora.model_dump_json(), "step": str(step), "run_id": token}
     state = {
         "step": step,
@@ -128,8 +137,10 @@ def save_checkpoint(
         "rng": torch.get_rng_state(),
         "cuda_rng": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
     }
+    if stage2:
+        metadata["hicod_stage2"] = json.dumps(model.stage2_spec, allow_nan=False)
     if stage_state is not None:
-        state["stage1"] = stage_state
+        state["stage2" if stage2 else "stage1"] = stage_state
         if "validation" in stage_state:
             metadata["hicod_validation"] = json.dumps(stage_state["validation"])
     state_path = path.with_suffix(".pt")
@@ -156,7 +167,7 @@ def resume(
     if state["data"] != data_spec:
         raise ValueError("Dataset, mask, window, distributed size, batching or seed changed since checkpoint")
     if stage_state is not None:
-        stage_state.update(state["stage1"])
+        stage_state.update(state["stage2" if data_spec.get("stage") == "stage2" else "stage1"])
     optimizer.load_state_dict(state["optimizer"])
     torch.set_rng_state(state["rng"])
     if device.type == "cuda" and state["cuda_rng"] is not None:
@@ -166,6 +177,8 @@ def resume(
 
 def load_lora(model: LTXVideo, adapter_path: str | None) -> dict[str, torch.nn.Parameter]:
     net = model.load_transformer(train_lora=True, adapter_path=adapter_path)
+    if getattr(model, "stage2_spec", None):
+        raise ValueError("Use the Stage 2 runner for Stage 2 checkpoints")
     trainable = {k: p for k, p in net.named_parameters() if p.requires_grad}
     if not trainable or any(".lora_" not in k for k in trainable):
         raise RuntimeError("Only LoRA parameters may receive gradients")

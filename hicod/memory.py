@@ -6,6 +6,7 @@ import math
 from collections import defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
+from functools import cached_property
 from itertools import pairwise
 from typing import TYPE_CHECKING
 
@@ -42,6 +43,8 @@ class ObservationMemoryBank:
     box: LatentBox
     scale_factors: SpatioTemporalScaleFactors = VIDEO_SCALE_FACTORS
     storage_device: torch.device | str = "cpu"
+    original_ids: tuple[int, ...] | None = None
+    total_frames: int | None = None
 
     def __post_init__(self) -> None:
         x = self.latent
@@ -53,8 +56,23 @@ class ObservationMemoryBank:
             raise ValueError("Expected a positive finite FPS")
         if any(type(v) is not int or v <= 0 for v in self.scale_factors):
             raise ValueError("Invalid VAE scale factors")
-        if self.num_frames > x.shape[1]:
-            raise ValueError("The observation latent does not cover all original RGB frames")
+        stride = self.scale_factors.time
+        valid = 1 + (self.rgb_frames - 1) // stride
+        padded = 1 + (self.rgb_frames - 1 + stride - 1) // stride
+        if self.original_ids is None:
+            if self.total_frames is not None or padded > x.shape[1]:
+                raise ValueError("The observation latent does not cover all original RGB frames")
+        else:
+            ids = tuple(self.original_ids)
+            if (
+                type(self.total_frames) is not int
+                or self.total_frames not in (valid, padded)
+                or len(ids) != x.shape[1]
+                or any(type(i) is not int or not 0 <= i < self.total_frames for i in ids)
+                or any(a >= b for a, b in pairwise(ids))
+            ):
+                raise ValueError("Expected increasing packed observation IDs inside the original timeline")
+            object.__setattr__(self, "original_ids", ids)
         h, w = self.canvas_size
         y1, x1, y2, x2 = self.box
         if any(type(v) is not int for v in (*self.canvas_size, *self.box)) or not (
@@ -69,13 +87,21 @@ class ObservationMemoryBank:
 
     @property
     def num_frames(self) -> int:
-        """Count a partially valid final causal group, but no padding-only group."""
+        """Number of valid latent positions on the original timeline."""
+        if self.total_frames is not None:
+            return self.total_frames
         stride = self.scale_factors.time
         return 1 + (self.rgb_frames - 1 + stride - 1) // stride
 
+    @cached_property
+    def id_to_offset(self) -> dict[int, int]:
+        ids = self.original_ids if self.original_ids is not None else range(self.num_frames)
+        return {frame: offset for offset, frame in enumerate(ids)}
+
     @property
     def padding_frames(self) -> int:
-        return 1 + (self.latent.shape[1] - 1) * self.scale_factors.time - self.rgb_frames
+        count = self.total_frames or self.latent.shape[1]
+        return max(0, 1 + (count - 1) * self.scale_factors.time - self.rgb_frames)
 
     @property
     def canvas_pixels(self) -> tuple[int, int]:
@@ -92,7 +118,11 @@ class ObservationMemoryBank:
         """Return a [C,H,W] view indexed by the original latent time."""
         if type(index) is not int or not 0 <= index < self.num_frames:
             raise IndexError("Observation index is outside valid latent time")
-        return self.latent[:, index]
+        try:
+            packed = self.id_to_offset[index]
+        except KeyError as error:
+            raise IndexError("Observation index was not encoded into this packed bank") from error
+        return self.latent[:, packed]
 
     @classmethod
     @torch.no_grad()
@@ -146,6 +176,7 @@ def select_memory(
     *,
     num_frames: int,
     clip_radius: int | None = None,
+    sparse: bool = False,
 ) -> dict[int, tuple[int, ...]]:
     """Map each window active to its nearest inactive frames between global actives.
 
@@ -181,6 +212,19 @@ def select_memory(
         if active[0] != 0:
             refs[active[0]][:0] = range(active[0] - clip_radius, active[0])
         refs[active[-1]].extend(range(active[-1] + 1, active[-1] + clip_radius + 1))
+    if sparse:
+        selected: dict[int, list[int]] = {}
+        for owner, frames in refs.items():
+            keep: list[int] = []
+            for side in (-1, 1):
+                candidates = [j for j in frames if (j - owner) * side > 0]
+                if not candidates:
+                    continue
+                radius = max(abs(j - owner) for j in candidates)
+                distances = {1, max(1, radius // 2), radius}
+                keep.extend(j for j in candidates if abs(j - owner) in distances)
+            selected[owner] = sorted(keep)
+        refs = selected
     return {i: tuple(frames) for i, frames in refs.items()}
 
 
@@ -253,6 +297,7 @@ def build_observation_memory(
     device: torch.device | str,
     *,
     clip_radius: int | None = None,
+    sparse: bool = False,
 ) -> MemoryInput:
     """Compress on the bank device, then transfer only packed data to the target.
 
@@ -268,6 +313,7 @@ def build_observation_memory(
         window_active_indices,
         num_frames=memory_bank.num_frames,
         clip_radius=clip_radius,
+        sparse=sparse,
     )
     # Each owner is globally nearest. Shared midpoints have the same distance.
     distance = {j: abs(j - i) for i, frames in refs.items() for j in frames}
@@ -284,8 +330,7 @@ def build_observation_memory(
     tokens: dict[int, Tensor] = {}
     bounds: dict[int, Tensor] = {}
     for kernel, ids in groups.items():
-        take = torch.tensor(ids, dtype=torch.long, device=latent.device)
-        frames = latent.transpose(0, 1).index_select(0, take)
+        frames = torch.stack([memory_bank.frame(i) for i in ids])
         pooled = compress_spatial(frames, kernel)
         packed = patchifier.patchify(pooled.unsqueeze(2))
         tokens.update(zip(ids, packed.unbind(), strict=True))

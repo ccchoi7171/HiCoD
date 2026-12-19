@@ -1,0 +1,107 @@
+# Stage 2 pilot values for verification. Review sampling, losses and budget before training.
+stage: stage2
+base_config: configs/base.yaml
+inference_config: configs/inference.yaml  # Single source for the global schedule, windows and prompt sigma
+device: cuda
+precision: bf16
+seed: 1729
+stage1_adapter: null
+resume: null
+output_dir: outputs/stage2
+
+data:
+  videos: dataset/videos
+  captions: dataset/captions
+  latents: cache/videos
+  conditions: cache/captions
+  expected: {121f: 20000, longvideos: 3000}
+  # Use the four directories above. A project-relative metadata JSONL is optional.
+  manifest: null
+  staging_root: cache/caption768-v1  # Only --staging reads this tree and its job/inventory.jsonl
+  groups: null
+  validation_fraction: 0.01
+  validation_ids: null
+  test_ids: null
+
+caption_dropout: 0.10
+memory: sparse  # sparse | full. Hierarchical inference always uses full memory.
+spatial_mask:
+  canvas_size: 768
+  probabilities:
+    Left: 0.10
+    Right: 0.10
+    Top: 0.10
+    Bottom: 0.10
+    Top-Left: 0.05
+    Top-Right: 0.05
+    Bottom-Left: 0.05
+    Bottom-Right: 0.05
+    Left-Right: 0.15
+    Top-Bottom: 0.15
+    All Directions: 0.10
+  generation_ratio: [0.25, 0.75]
+  all_directions:
+    generation_ratio: [0.25, 0.75]
+    min_margin_px: 64
+  symmetry_probability: {opposite: 0.50, all: 0.75}
+  asymmetric_split: [0.30, 0.70]
+
+# Provisional Stage 2 sampler settings. Review before full training.
+sampling:
+  late_steps: 8
+  draws_per_epoch: 23000
+  source_weights: {short: 0.20, long: 0.80}
+  state_weights:
+    depth_5: 0.10
+    depth_4: 0.10
+    depth_3: 0.10
+    depth_2: 0.10
+    depth_1: 0.10
+    depth_0_entry: 0.10
+    depth_0_progress: 0.20
+    depth_0_late: 0.20
+  k_weights: {'8': 0.70, '16': 0.20, full: 0.10}
+  entry_probability: 0.25
+
+correction:
+  enabled: true
+  blocks: [23]  # zero-based video self-attention indices
+  rank: 32
+  gate_bias: -2.0
+
+matching:
+  enabled: true
+  max_queries: 64
+  max_pairs: 128
+  max_temporal_distance: null
+  generated_key_confidence: 0.5
+  negatives: 4
+  min_similarity: 0.75
+  min_margin: 0.05
+  cycle_tolerance: 2.0
+  negative_exclusion_radius: 2
+  negative_similarity_max: 0.65
+  boundary_width: 2
+loss:
+  margin: 0.5
+  max_improvement: 0.4
+  keep_tolerance: 0.1
+  lambda_am: 0.1
+  lambda_aa: 0.05
+
+cpu_prefetch: true
+gradient_checkpointing: true
+gradient_accumulation_steps: 4
+epochs: 1
+learning_rate: 0.0001
+correction_learning_rate: 0.0001
+weight_decay: 0.01
+max_grad_norm: 1.0
+save_every: 500
+log_every: 10
+validations_per_epoch: 4
+validation_limit: 2  # Per subset. 0 uses every held-out original.
+validation:
+  k: 8  # Positive integer or full, independent of the training mixture
+  long_states: [entry, progress]  # Also supports first, zero_entry and late
+  contrast: zero  # --validate --diagnose compares zero, shuffle or full against the normal pass

@@ -1,4 +1,7 @@
-"""Stage 2 uses a real long-video prefix with the sampled layout's memory flanks."""
+"""Shared adapter initialization and legacy prefix helpers for CachedDataset callers.
+
+Stage 2 training uses active.read_draw and active.prepare on global IDs.
+"""
 
 from pathlib import Path
 

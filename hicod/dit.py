@@ -4,14 +4,15 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal, overload
 
 import torch
-from ltx_core.guidance.perturbations import BatchedPerturbationConfig
+from ltx_core.guidance.perturbations import BatchedPerturbationConfig, PerturbationType
 from ltx_core.model.transformer import Modality, TokenTimesteps
 from torch import Tensor, nn
 
 from hicod.attention import JointAttention, Span, joint_attention
+from hicod.correction import CorrectionRuntime
 
 if TYPE_CHECKING:
     from ltx_core.model.transformer.transformer_args import TransformerArgs
@@ -59,19 +60,20 @@ def prepare_joint_input(
 ) -> JointInput:
     """Restore observations over current [1,C,K,H,W] samples. Sigmas follow caller order.
 
-    An active-only bank already contains exactly the selected observations in
-    chronological order. Its local offsets never replace the original frame IDs.
+    Packed banks retain original IDs. ``active_only`` describes the GT tensor
+    accepted by ``training_pair`` and does not change observation lookup.
     """
     ids = tuple(frame_ids)
     if not ids or len(set(ids)) != len(ids) or any(type(i) is not int or i < 0 for i in ids):
         raise ValueError("Expected unique valid original frame indices")
-    if active_only:
+    packed_stage1 = active_only and bank.original_ids is None
+    if packed_stage1:
         if memory is not None:
-            raise ValueError("An active-only observation bank cannot provide memory")
+            raise ValueError("Only an explicitly indexed observation bank can provide packed memory")
         if len(ids) != bank.num_frames or len(ids) != bank.latent.shape[1] or ids != tuple(sorted(ids)):
             raise ValueError("Expected one packed observation per strictly increasing original frame index")
-    elif max(ids) >= bank.num_frames:
-        raise ValueError("Original frame index outside the observation bank")
+    elif max(ids) >= bank.num_frames or (active_only and ids != tuple(sorted(ids))):
+        raise ValueError("Original frame index outside the observation bank or out of order")
     if active.shape != (1, bank.latent.shape[0], len(ids), *bank.canvas_size) or not active.is_floating_point():
         raise ValueError("Active canvas must be floating [1,C,K,H,W] matching the bank")
     if model.scale_factors != bank.scale_factors or model.patchifier.patch_size != (1, 1, 1):
@@ -81,7 +83,16 @@ def prepare_joint_input(
     if sigmas.shape != (len(ids),) or not ((sigmas >= 0) & (sigmas <= 1)).all():
         raise ValueError("Expected one finite flow sigma in [0,1] per active latent")
     order = torch.tensor(ids, device="cpu")
-    crop = bank.latent if active_only else bank.latent.index_select(1, order.to(bank.latent.device))
+    if packed_stage1:
+        # Stage 1 packs selected observations in caller order while preserving
+        # original IDs only for positional encoding.
+        crop = bank.latent
+    else:
+        try:
+            offsets = [bank.id_to_offset[i] for i in ids]
+            crop = bank.latent.index_select(1, torch.tensor(offsets, device=bank.latent.device))
+        except KeyError as error:
+            raise ValueError("Packed observation bank is missing an active frame") from error
     crop = crop.to(active)
     state = model.spatial_state([crop], [bank.box], canvas_size=bank.canvas_size, fps=bank.fps, frame_ids=order)
     generated = state.denoise_mask.tensor.squeeze(-1).bool()
@@ -119,6 +130,25 @@ class _IsolatedActives:
     tokens_per_frame: int
 
 
+@dataclass(frozen=True)
+class CorrectionAux:
+    """Explicit differentiable outputs of selected checkpointed attention blocks."""
+
+    before: Tensor
+    after: Tensor
+    valid: Tensor
+    block_indices: Tensor
+    gate_mean: Tensor
+    gate_min: Tensor
+    gate_max: Tensor
+    correction_norm: Tensor
+    hidden_norm: Tensor
+    valid_queries: Tensor
+    lookup_elements: Tensor
+    timings: tuple[dict[str, float], ...] = ()
+    gate_histogram: Tensor | None = None
+
+
 def _masked(q, k, v, heads, mask, *, fallback, unmasked):
     if isinstance(mask, JointAttention):
         return joint_attention(q, k, v, heads, mask)
@@ -137,6 +167,95 @@ def _run_video_blocks(net: nn.Module, args: TransformerArgs) -> Tensor:
     return net._process_output(net.scale_shift_table, net.norm_out, net.proj_out, result.x, result.timestep_embedding)
 
 
+def _run_corrected_blocks(
+    net: nn.Module,
+    args: TransformerArgs,
+    plan: JointAttention,
+    score_pairs: Tensor | None,
+    score_relations: Tensor | None,
+    profile: bool = False,
+    return_aux: bool = True,
+) -> Tensor | tuple[Tensor, CorrectionAux]:
+    """Run each block once and expose selected sparse scores through checkpoint outputs."""
+    enable_joint_attention(net)
+    corrections = getattr(net, "hicod_corrections", None)
+    if corrections is None or not corrections:
+        raise ValueError("Correction was requested before install_corrections")
+    perturbations = BatchedPerturbationConfig.empty(1, net.num_blocks, args.x.device, args.x.dtype)
+    timings = []
+    captures: list[tuple[Tensor, ...]] = []
+    block_indices: list[int] = []
+    video = args
+    for index, block in enumerate(net.transformer_blocks):
+        video = net.block_input_processor(
+            video,
+            perturbations,
+            index,
+            self_attn_type=PerturbationType.SKIP_VIDEO_SELF_ATTN,
+            cross_attn_type=PerturbationType.SKIP_A2V_CROSS_ATTN,
+        )
+        key = str(index)
+        runtime = None
+        if key in corrections:
+            runtime = CorrectionRuntime(
+                corrections[key], score_pairs, score_relations, profile=profile, collect=return_aux
+            )
+            video = replace(video, self_attention_mask=replace(plan, correction=runtime))
+
+        def run_block(video_args, audio_args, *, _block=block, _runtime=runtime):
+            if _runtime is None or not _runtime.collect:
+                return _block(video=video_args, audio=audio_args)
+            try:
+                video_out, audio_out = _block(video=video_args, audio=audio_args)
+                if _runtime.capture is None:
+                    raise RuntimeError("Selected correction block did not produce diagnostics")
+                return video_out, audio_out, *_runtime.capture
+            finally:
+                # Non-reentrant checkpointing can stop inside the block during replay.
+                _runtime.capture = None
+
+        if net._enable_gradient_checkpointing and net.training:
+            output = torch.utils.checkpoint.checkpoint(run_block, video, None, use_reentrant=False)
+        else:
+            output = run_block(video, None)
+        video = output[0]
+        if runtime is not None and runtime.collect:
+            captures.append(tuple(output[2:]))
+            block_indices.append(index)
+            if runtime.timings:
+                timings.append(runtime.timings)
+        video = replace(video, self_attention_mask=plan)
+
+    prediction = net._process_output(
+        net.scale_shift_table, net.norm_out, net.proj_out, video.x, video.timestep_embedding
+    )
+    if not return_aux:
+        return prediction
+    before = torch.stack([value[0] for value in captures])
+    after = torch.stack([value[1] for value in captures])
+    valid = torch.stack([value[2] & value[3] for value in captures])
+
+    def metric(index: int) -> Tensor:
+        return torch.stack([value[index] for value in captures])
+
+    aux = CorrectionAux(
+        before,
+        after,
+        valid,
+        torch.tensor(block_indices, dtype=torch.long, device=prediction.device),
+        gate_mean=metric(4),
+        gate_min=metric(5),
+        gate_max=metric(6),
+        correction_norm=metric(7),
+        hidden_norm=metric(8),
+        valid_queries=metric(9),
+        lookup_elements=metric(10),
+        timings=tuple(timings),
+        gate_histogram=metric(11) if profile else None,
+    )
+    return prediction, aux
+
+
 def _forward_isolated(net: nn.Module, video: Modality, window: JointInput) -> Tensor:
     cells = window.canvas_shape[-2] * window.canvas_shape[-1]
     if video.latent.shape[1] != cells * len(window.active_ranges) or any(
@@ -147,7 +266,17 @@ def _forward_isolated(net: nn.Module, video: Modality, window: JointInput) -> Te
     return _run_video_blocks(net, replace(args, self_attention_mask=_IsolatedActives(cells)))
 
 
-def forward_with_memory(net: nn.Module, video: Modality, window: JointInput, backend: str) -> Tensor:
+def forward_with_memory(
+    net: nn.Module,
+    video: Modality,
+    window: JointInput,
+    backend: str,
+    score_pairs: Tensor | None = None,
+    score_relations: Tensor | None = None,
+    return_aux: bool = False,
+    disable_correction: bool = False,
+    profile: bool = False,
+) -> Tensor | tuple[Tensor, CorrectionAux]:
     """Use pinned LTX preprocessing, native checkpointed blocks and the original output head."""
     prep = net.video_args_preprocessor
     args = prep.prepare(video, None)
@@ -170,13 +299,43 @@ def forward_with_memory(net: nn.Module, video: Modality, window: JointInput, bac
         mem.reference_map,
         prep.rope_type,
         backend,
+        window.generation_mask[:, : window.active_count],
+        torch.cat(
+            [window.sigmas[i].expand(end - start) for i, (start, end) in enumerate(window.active_ranges.values())]
+        ),
     )
     if plan.valid_count != video.latent.shape[1]:
         raise ValueError("Memory token ranges do not match the input sequence")
     # Pass the immutable plan through the block arguments, including checkpoint
     # recomputation. Disable the single default rotation, not QK normalization.
     args = replace(args, positional_embeddings=None, self_attention_mask=plan)
-    return _run_video_blocks(net, args)
+    corrections = getattr(net, "hicod_corrections", None)
+    if type(profile) is not bool:
+        raise ValueError("profile must be boolean")
+    enabled = not disable_correction and corrections is not None and bool(corrections)
+    if score_pairs is not None and not enabled:
+        raise ValueError("Sparse correction scores require an enabled correction module")
+    if enabled:
+        return _run_corrected_blocks(net, args, plan, score_pairs, score_relations, profile, return_aux)
+    prediction = _run_video_blocks(net, args)
+    if return_aux:
+        empty = prediction.new_empty((0, 0, 0), dtype=torch.float32)
+        scalar = prediction.new_empty((0,), dtype=torch.float32)
+        aux = CorrectionAux(
+            empty,
+            empty,
+            torch.empty((0, 0, 0), dtype=torch.bool, device=prediction.device),
+            torch.empty((0,), dtype=torch.long, device=prediction.device),
+            scalar,
+            scalar,
+            scalar,
+            scalar,
+            scalar,
+            scalar,
+            scalar,
+        )
+        return prediction, aux
+    return prediction
 
 
 def enable_joint_attention(net: nn.Module) -> None:
@@ -189,6 +348,7 @@ def enable_joint_attention(net: nn.Module) -> None:
         attn.masked_attention_function = partial(_masked, fallback=handler, unmasked=attn.attention_function)
 
 
+@overload
 def predict_joint(
     model: LTXVideo,
     window: JointInput,
@@ -198,7 +358,47 @@ def predict_joint(
     prompt_sigma: Tensor | float,
     backend: str = "sdpa",
     isolate_actives: bool = False,
-) -> Tensor:
+    score_pairs: Tensor | None = None,
+    score_relations: Tensor | None = None,
+    return_aux: Literal[False] = False,
+    disable_correction: bool = False,
+    profile: bool = False,
+) -> Tensor: ...
+
+
+@overload
+def predict_joint(
+    model: LTXVideo,
+    window: JointInput,
+    context: Tensor,
+    context_mask: Tensor,
+    *,
+    prompt_sigma: Tensor | float,
+    backend: str = "sdpa",
+    isolate_actives: bool = False,
+    score_pairs: Tensor | None = None,
+    score_relations: Tensor | None = None,
+    return_aux: bool,
+    disable_correction: bool = False,
+    profile: bool = False,
+) -> Tensor | tuple[Tensor, CorrectionAux]: ...
+
+
+def predict_joint(
+    model: LTXVideo,
+    window: JointInput,
+    context: Tensor,
+    context_mask: Tensor,
+    *,
+    prompt_sigma: Tensor | float,
+    backend: str = "sdpa",
+    isolate_actives: bool = False,
+    score_pairs: Tensor | None = None,
+    score_relations: Tensor | None = None,
+    return_aux: bool = False,
+    disable_correction: bool = False,
+    profile: bool = False,
+) -> Tensor | tuple[Tensor, CorrectionAux]:
     """Predict [1,active_tokens,C] velocities, zero outside generated cells.
 
     The prompt-side AdaLN requires one explicit global sigma. It is not
@@ -218,8 +418,19 @@ def predict_joint(
             raise ValueError("Active isolation requires a window without memory")
         transformer_fn = partial(_forward_isolated, window=window)
     elif with_memory:
-        transformer_fn = partial(forward_with_memory, window=window, backend=backend)
-    velocity = model(
+        transformer_fn = partial(
+            forward_with_memory,
+            window=window,
+            backend=backend,
+            score_pairs=score_pairs,
+            score_relations=score_relations,
+            return_aux=return_aux,
+            disable_correction=disable_correction,
+            profile=profile,
+        )
+    elif return_aux or score_pairs is not None:
+        raise ValueError("Correction diagnostics require nonempty Observation Memory")
+    result = model(
         window.tokens,
         context=context,
         context_mask=context_mask,
@@ -229,5 +440,10 @@ def predict_joint(
         positions=window.actual_positions if with_memory else window.relative_positions,
         transformer_fn=transformer_fn,
     )
+    aux = None
+    velocity = result
+    if return_aux:
+        velocity, aux = result
     n = window.active_count
-    return velocity[:, :n].masked_fill(~window.generation_mask[:, :n, None], 0)
+    velocity = velocity[:, :n].masked_fill(~window.generation_mask[:, :n, None], 0)
+    return (velocity, aux) if return_aux else velocity

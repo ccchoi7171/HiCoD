@@ -1,4 +1,4 @@
-"""Train the baseline or run sparse mixed-noise HiCoD Stage 1 on one device."""
+"""Train the baseline, sparse mixed-noise Stage 1 or memory-corrected HiCoD Stage 2."""
 
 import argparse
 
@@ -9,8 +9,8 @@ from models.ltx import project_path
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--stage", choices=("baseline", "stage1"), default="baseline")
-    parser.add_argument("--config", help="Project-relative YAML (default configs/train.yaml or configs/stage1.yaml)")
+    parser.add_argument("--stage", choices=("baseline", "stage1", "stage2"), default="baseline")
+    parser.add_argument("--config", help="Project-relative YAML. Defaults to the selected stage's configuration")
     parser.add_argument("--resume", help="Project-relative .safetensors (training also requires paired .pt)")
     parser.add_argument("--device")
     parser.add_argument("--precision", choices=("bf16", "fp32"))
@@ -23,52 +23,88 @@ def main() -> None:
     baseline.add_argument("--dataset", choices=("121f", "longvideos"))
     for key in ("long-window", "steps", "batch-size", "validate-every"):
         baseline.add_argument("--" + key, type=int)
-    stage1 = parser.add_argument_group("Stage 1")
-    action = stage1.add_mutually_exclusive_group()
+    joint = parser.add_argument_group("Stage 1 and Stage 2")
+    action = joint.add_mutually_exclusive_group()
     action.add_argument("--check-data", action="store_true", help="Audit files and source splits without a model")
     action.add_argument("--simulate", type=int, metavar="N", help="Simulate N samples on CPU without data or weights")
-    action.add_argument("--dry-run", action="store_true", help="One backward per subset, no optimizer or writes")
+    action.add_argument("--dry-run", action="store_true", help="Backward per probe without an optimizer or writes")
     action.add_argument("--validate", action="store_true", help="Fixed held-out inputs, no optimizer or writes")
-    stage1.add_argument("--allow-partial", action="store_true", help="Use complete quartets only during verification")
-    stage1.add_argument(
-        "--staging", action="store_true", help="Explicit read-only staging data, requires --allow-partial"
-    )
-    stage1.add_argument(
-        "--sample", action="append", metavar="SUBSET/ID", help="Limit partial verification to named originals"
-    )
-    stage1.add_argument("--diagnose", action="store_true", help="Validation only, compare isolated vs joint attention")
+    joint.add_argument("--allow-partial", action="store_true", help="Use complete quartets only during verification")
+    joint.add_argument("--staging", action="store_true", help="Read-only staging data, requires --allow-partial")
+    joint.add_argument("--sample", action="append", metavar="SUBSET/ID", help="Limit partial verification to named IDs")
+    joint.add_argument("--diagnose", action="store_true", help="Validation only, run one controlled comparison")
+    joint.add_argument("--epochs", type=int)
+    joint.add_argument("--validation-limit", type=int, help="Maximum fixed originals per subset, 0 uses all")
+    joint.add_argument("--output-dir", help="Project-relative run directory")
+    stage1 = parser.add_argument_group("Stage 1")
     stage1.add_argument("--inference-steps", type=int, help="Validation only, run sparse Euler from pure noise")
-    for key in ("active-count", "long-repeats", "long-min-stride", "epochs", "validation-limit"):
+    for key in ("active-count", "long-repeats", "long-min-stride"):
         stage1.add_argument("--" + key, type=int)
-    stage1.add_argument("--output-dir", help="Project-relative Stage 1 run directory")
+    stage2 = parser.add_argument_group("Stage 2")
+    stage2.add_argument(
+        "--contrast",
+        choices=("zero", "shuffle", "full"),
+        help="Select one --validate --diagnose control, keeping the normal prediction fixed",
+    )
+    stage2.add_argument("--stage1-adapter", help="Stage 1 .safetensors for a fresh Stage 2 run")
+    stage2.add_argument("--allow-random-init", action="store_true", help="Verification only, initialize a fresh LoRA")
+    stage2.add_argument(
+        "--case",
+        action="append",
+        metavar="STEP:K[:WINDOW_INDEX:OFFSET]",
+        help="Stage 2 dry run only. Repeat for multiple probes. K can be full",
+    )
     args = vars(parser.parse_args())
-    joint = args.pop("stage") == "stage1"
-    path = args.pop("config") or ("configs/stage1.yaml" if joint else "configs/train.yaml")
+    stage = args.pop("stage")
+    default = "train" if stage == "baseline" else stage
+    path = args.pop("config") or f"configs/{default}.yaml"
     config = yaml.safe_load(project_path(path).read_text())
-    if config.get("stage", "baseline") != ("stage1" if joint else "baseline"):
+    if not isinstance(config, dict) or config.get("stage", "baseline") != stage:
         parser.error("Choose the matching --stage and --config together")
-    forbidden = baseline if joint else stage1
-    for option in forbidden._group_actions:
-        value = args.pop(option.dest)
-        if value is not None and value is not False:
-            parser.error(f"{option.option_strings[0]} is for {forbidden.title} only")
-    if joint:
-        from training.stage1.runner import run
-
-        flags = {k: args.pop(k) for k in ("check_data", "dry_run", "validate", "staging", "allow_partial", "diagnose")}
-        flags["selected"] = args.pop("sample")
-        flags["simulate_count"] = args.pop("simulate")
-        steps = args.pop("inference_steps")
-        if steps is not None and (steps < 1 or not flags["validate"]):
-            parser.error("--inference-steps requires --validate and a positive count")
-        flags["inference_steps"] = steps or 0
-        config.update({key: value for key, value in args.items() if value is not None})
-        run(config, **flags)
-    else:
+    for group, allowed in (
+        (baseline, {"baseline"}),
+        (stage1, {"stage1"}),
+        (stage2, {"stage2"}),
+        (joint, {"stage1", "stage2"}),
+    ):
+        if stage in allowed:
+            continue
+        for option in group._group_actions:
+            value = args.pop(option.dest)
+            if value is not None and value is not False:
+                parser.error(f"{option.option_strings[0]} is for {group.title} only")
+    if stage == "baseline":
         from training.trainer import train
 
         config.update({key: value for key, value in args.items() if value is not None})
         train(config)
+        return
+
+    flags = {k: args.pop(k) for k in ("check_data", "dry_run", "validate", "staging", "allow_partial", "diagnose")}
+    flags["selected"] = args.pop("sample")
+    flags["simulate_count"] = args.pop("simulate")
+    if stage == "stage1":
+        from training.stage1.runner import run as run_stage1
+
+        steps = args.pop("inference_steps")
+        if steps is not None and (steps < 1 or not flags["validate"]):
+            parser.error("--inference-steps requires --validate and a positive count")
+        flags["inference_steps"] = steps or 0
+    else:
+        from training.stage2.runner import run as run_stage2
+
+        contrast = args.pop("contrast")
+        if contrast:
+            if not (flags["validate"] and flags["diagnose"]):
+                parser.error("--contrast requires --validate --diagnose")
+            config["validation"]["contrast"] = contrast
+        flags["cases"] = args.pop("case")
+        flags["allow_random_init"] = args.pop("allow_random_init")
+    config.update({key: value for key, value in args.items() if value is not None})
+    if stage == "stage1":
+        run_stage1(config, **flags)
+    else:
+        run_stage2(config, **flags)
 
 
 if __name__ == "__main__":
