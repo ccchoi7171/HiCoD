@@ -21,8 +21,11 @@ def training_context(
 
 
 def joint_loss(window: JointInput, velocity: Tensor, target: Tensor) -> Tensor:
-    """Only active generated cells receive direct velocity loss."""
+    """Average per-sample FP32 squared-error sums normalized by generated tokens × channels."""
     if velocity.shape != target.shape or target.shape != window.tokens[:, : window.active_count].shape:
         raise ValueError("Expected active-only predictions and targets")
     mask = window.generation_mask[:, : window.active_count]
+    # Flexible clamps its denominator. An empty target is invalid for HiCoD.
+    if not mask.any(dim=1).all():
+        raise ValueError("Each sample must contain at least one generated active token")
     return compute_modality_loss(velocity.float(), target.float(), mask).mean()

@@ -30,6 +30,23 @@ __all__ = [
 ]
 
 
+def read_conditions(path: Path, sample_id: str) -> dict[str, Tensor]:
+    """Load unbatched, pre-connector text features from a matched PT."""
+    record = torch.load(path, map_location="cpu", weights_only=True)
+    if not isinstance(record, dict):
+        raise TypeError(f"{sample_id}: expected a text cache record")
+    result = {key: value for key, value in record.items() if isinstance(value, Tensor)}
+    if "video_prompt_embeds" not in result or "prompt_attention_mask" not in result:
+        raise ValueError(f"{sample_id}: missing cached video text features or attention mask")
+    video = result["video_prompt_embeds"]
+    mask = result["prompt_attention_mask"]
+    if video.ndim != 2 or mask.ndim != 1 or video.shape[0] != mask.shape[0]:
+        raise ValueError(f"{sample_id}: text embedding and attention mask shapes do not match")
+    if "audio_prompt_embeds" in result and result["audio_prompt_embeds"].shape[0] != mask.shape[0]:
+        raise ValueError(f"{sample_id}: audio text embedding and attention mask shapes do not match")
+    return result
+
+
 class CachedDataset(Dataset[dict[str, Any]]):
     """Workers read GT, text and only the observed RGB crop. The main process owns the VAE."""
 
@@ -84,19 +101,7 @@ class CachedDataset(Dataset[dict[str, Any]]):
         return len(self.sample_ids)
 
     def conditions(self, sample_id: str) -> dict[str, Tensor]:
-        record = torch.load(self.root / self._conditions / f"{sample_id}.pt", map_location="cpu", weights_only=True)
-        if not isinstance(record, dict):
-            raise TypeError(f"{sample_id}: expected a text cache record")
-        result = {key: value for key, value in record.items() if isinstance(value, Tensor)}
-        if "video_prompt_embeds" not in result or "prompt_attention_mask" not in result:
-            raise ValueError(f"{sample_id}: missing cached video text features or attention mask")
-        video = result["video_prompt_embeds"]
-        mask = result["prompt_attention_mask"]
-        if video.ndim != 2 or mask.ndim != 1 or video.shape[0] != mask.shape[0]:
-            raise ValueError(f"{sample_id}: text embedding and attention mask shapes do not match")
-        if "audio_prompt_embeds" in result and result["audio_prompt_embeds"].shape[0] != mask.shape[0]:
-            raise ValueError(f"{sample_id}: audio text embedding and attention mask shapes do not match")
-        return result
+        return read_conditions(self.root / self._conditions / f"{sample_id}.pt", sample_id)
 
     def __getitem__(self, key: int | tuple[int, int] | tuple[int, int, int]) -> dict[str, Any]:
         # Passing the epoch with the index works even with prefetched or persistent workers.

@@ -7,9 +7,10 @@ and prediction function.
 
 The dependency runs from training and inference through HiCoD to
 [`models.ltx`](../models/ltx.py). The LTX wrapper can run on its own.
-`predict_joint` supplies a custom Transformer forward only for windows with
-memory. The first such call installs the joint attention handler on each
-video block. Ordinary masks still use the original LTX handler.
+`predict_joint` supplies a custom Transformer forward for windows with
+memory and for the optional peer-isolation diagnostic. The first such call
+installs an attention handler on each video block. Ordinary masks still use
+the original LTX handler.
 
 | Read in order | What to look for |
 | --- | --- |
@@ -36,7 +37,12 @@ the one-frame cell. Memory edges use original seconds and canvas pixels.
 Each memory frame directly attends to its linked actives and its own tokens.
 The default `sdpa` backend normalizes all permitted keys together.
 Use `backend="reference"` only for small dense comparisons with memory.
-Empty windows of memory use the native LTX self-attention path.
+Windows without memory use the native LTX self-attention path. Stage 1 packs
+K independently observed crops and K target slices in the same chronological
+order. Original IDs determine L0 and GT alignment. Active attention receives
+rank-based positions and per-token timesteps. The optional validation-only
+isolation probe partitions self-attention by frame after RoPE in every block.
+See [Stage 1](training.md#stage-1) for its input and evaluation contracts.
 
 The inference schedule calls `prepare_joint_input` with the current canvas and
 optional memory. It blends the predicted velocities across overlapping windows,

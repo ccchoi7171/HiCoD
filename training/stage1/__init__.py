@@ -1,1 +1,1 @@
-"""Short clips with independent noise levels and no memory tokens."""
+"""Sparse, memory-free joint denoising of Short and Long video latents."""

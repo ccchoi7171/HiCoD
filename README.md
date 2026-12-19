@@ -1,9 +1,9 @@
 # HiCoD
 
 HiCoD extends the visible part of a video on a larger canvas using LTX-2.5
-22B Dev. Each active latent frame has its own noise level. A shared memory
-supplies observations from other times, and the DiT uses separate temporal
-coordinates for active pairs and memory references.
+22B Dev. Each active latent frame has its own noise level. Stage 1 uses each
+active frame's own observations. Stage 2 and hierarchical inference can
+also supply observations from other times through shared memory.
 
 [Architecture](docs/architecture.md) · [Training and data](docs/training.md)
 
@@ -11,7 +11,8 @@ coordinates for active pairs and memory references.
 | --- | --- | --- |
 | Hierarchical video outpainting | [infer.py](infer.py) with `--pipeline hierarchical` | Inference pipeline |
 | LTX outpainting baseline | [infer.py](infer.py) or [train.py](train.py) | Inference and single-device LoRA training |
-| HiCoD Stage 1 and Stage 2 | [Short clips](training/stage1/short_clip.py) and [long clips](training/stage2/long_clip.py) | Training inputs and loss API. Joint training schedules remain open. |
+| HiCoD Stage 1 | [train.py](train.py) with `--stage stage1` | Sparse Short + Long joint LoRA training and fixed validation |
+| HiCoD Stage 2 | [Long clips](training/stage2/long_clip.py) | Training inputs, observation memory and Stage 1 adapter initialization |
 
 ## Model setup
 
@@ -65,8 +66,16 @@ RGB observation crop at each visit. The default run takes five optimizer steps.
 python train.py --config configs/train.yaml
 ```
 
-Changing `--dataset` switches the source clips. The [joint training APIs](docs/training.md#joint-training)
-take explicit latent IDs, noise and sigmas from the caller.
+Changing `--dataset` switches the baseline source clips.
+[Stage 1](docs/training.md#stage-1) uses both subsets. Check the source
+catalog in [stage1.yaml](configs/stage1.yaml) and verify the data before
+starting a run. These checks make no optimizer updates.
+
+```bash
+python train.py --stage stage1 --check-data
+python train.py --stage stage1 --simulate 35000
+python train.py --stage stage1 --dry-run
+```
 
 ## Code map
 
@@ -74,7 +83,7 @@ take explicit latent IDs, noise and sigmas from the caller.
 | --- | --- |
 | [models/](models/) | Upstream LTX integration and local pretrained weights |
 | [hicod/](hicod/) | Shared [memory](hicod/memory.py), [DiT](hicod/dit.py), [attention](hicod/attention.py) and [denoising](hicod/denoising.py) |
-| [training/](training/) | RGB crops, masks, training objectives, stage inputs and the baseline trainer |
+| [training/](training/) | RGB crops, masks, training objectives, Stage 1 and baseline training |
 | [inference/](inference/) | Video I/O, baseline sampler and hierarchical schedule |
 | [configs/](configs/) | Backbone and run settings |
 

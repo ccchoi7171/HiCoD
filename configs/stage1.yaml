@@ -1,0 +1,63 @@
+# Single-device Stage 1. Initial experiment settings, not optimized hyperparameters.
+stage: stage1
+base_config: configs/base.yaml  # LoRA targets/rank/alpha and gradient checkpointing
+device: cuda
+precision: bf16
+seed: 1729
+
+data:
+  videos: dataset/videos
+  captions: dataset/captions
+  latents: cache/videos
+  conditions: cache/captions
+  expected: {121f: 20000, longvideos: 3000}
+  # Read-only metadata for the full population, independent of cache completion order.
+  manifest: cache/caption768-v1/job/inventory.jsonl
+  staging_root: cache/caption768-v1  # Only with --staging --allow-partial in verification
+  groups: null
+  validation_fraction: 0.01
+  validation_ids: null
+  test_ids: null
+
+active_count: 2
+long_repeats: 1  # Set to 5 for stratified repeats of the same Long originals
+long_min_stride: 16  # Set to 1 for the full discrete 1/stride distribution
+noise_probabilities: {independent: 0.60, same: 0.20, pure: 0.20}
+prompt_sigma: 0.5  # Match the text AdaLN in configs/inference.yaml
+caption_dropout: 0.1
+
+spatial_mask:
+  canvas_size: 768
+  probabilities:
+    Left: 0.10
+    Right: 0.10
+    Top: 0.10
+    Bottom: 0.10
+    Top-Left: 0.05
+    Top-Right: 0.05
+    Bottom-Left: 0.05
+    Bottom-Right: 0.05
+    Left-Right: 0.15
+    Top-Bottom: 0.15
+    All Directions: 0.10
+  generation_ratio: [0.25, 0.75]
+  all_directions:
+    generation_ratio: [0.25, 0.75]
+    min_margin_px: 64
+  symmetry_probability: {opposite: 0.50, all: 0.75}
+  asymmetric_split: [0.30, 0.70]
+
+cpu_prefetch: true  # At most one decoded draw ahead inside an accumulation group
+epochs: 3  # Explicitly extend to at most 5
+gradient_accumulation_steps: 4  # One joint sample per forward. Flush the tail each epoch.
+learning_rate: 0.0001
+weight_decay: 0.01
+max_grad_norm: 1.0
+validations_per_epoch: 4
+validation_limit: 0  # Maximum fixed originals per subset, 0 uses all
+early_stopping: null  # Optional {metric: loss, patience: 4} in validation events
+
+output_dir: outputs/stage1
+resume: null
+save_every: 500  # Optimizer steps, also save on every validation
+log_every: 10

@@ -1,4 +1,4 @@
-"""Baseline single-device video LoRA training with dynamically encoded observations."""
+"""Single-device LoRA updates and checkpoints shared with the baseline training loop."""
 
 from __future__ import annotations
 
@@ -108,6 +108,8 @@ def save_checkpoint(
     step: int,
     device: torch.device,
     data_spec: dict,
+    *,
+    stage_state: dict | None = None,
 ) -> None:
     """Publish portable adapter weights and matching local optimizer/RNG state."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -126,6 +128,10 @@ def save_checkpoint(
         "rng": torch.get_rng_state(),
         "cuda_rng": torch.cuda.get_rng_state(device) if device.type == "cuda" else None,
     }
+    if stage_state is not None:
+        state["stage1"] = stage_state
+        if "validation" in stage_state:
+            metadata["hicod_validation"] = json.dumps(stage_state["validation"])
     state_path = path.with_suffix(".pt")
     tmp = path.with_suffix(".safetensors.tmp")
     tmp_state = state_path.with_suffix(".pt.tmp")
@@ -135,18 +141,63 @@ def save_checkpoint(
     tmp.replace(path)
 
 
-def resume(path: Path, optimizer: torch.optim.Optimizer, device: torch.device, data_spec: dict) -> int:
+def resume(
+    path: Path,
+    optimizer: torch.optim.Optimizer,
+    device: torch.device,
+    data_spec: dict,
+    *,
+    stage_state: dict | None = None,
+) -> int:
     state = torch.load(path.with_suffix(".pt"), map_location="cpu", weights_only=True)
     with safe_open(path, framework="pt") as f:
         if (f.metadata() or {}).get("run_id") != state["run_id"]:
             raise ValueError("The adapter and optimizer checkpoint are not a matching pair")
     if state["data"] != data_spec:
         raise ValueError("Dataset, mask, window, distributed size, batching or seed changed since checkpoint")
+    if stage_state is not None:
+        stage_state.update(state["stage1"])
     optimizer.load_state_dict(state["optimizer"])
     torch.set_rng_state(state["rng"])
     if device.type == "cuda" and state["cuda_rng"] is not None:
         torch.cuda.set_rng_state(state["cuda_rng"], device)
     return state["step"]
+
+
+def load_lora(model: LTXVideo, adapter_path: str | None) -> dict[str, torch.nn.Parameter]:
+    net = model.load_transformer(train_lora=True, adapter_path=adapter_path)
+    trainable = {k: p for k, p in net.named_parameters() if p.requires_grad}
+    if not trainable or any(".lora_" not in k for k in trainable):
+        raise RuntimeError("Only LoRA parameters may receive gradients")
+    return trainable
+
+
+def accumulated_step(
+    params: list[torch.nn.Parameter],
+    optimizer: torch.optim.Optimizer | None,
+    losses: Iterator[torch.Tensor],
+    count: int,
+    max_norm: float,
+    *,
+    probe: torch.Tensor | None = None,
+) -> tuple[float, float, float]:
+    """Average over the actual group size. An absent optimizer means backward only."""
+    if optimizer is not None:
+        optimizer.zero_grad(set_to_none=True)
+    total = 0.0
+    for _, loss in zip(range(count), losses, strict=True):
+        if not torch.isfinite(loss):
+            raise FloatingPointError("Non-finite training loss")
+        (loss / count).backward()
+        total += loss.item() / count
+    norm = torch.nn.utils.clip_grad_norm_(params, max_norm, error_if_nonfinite=True)
+    delta = 0.0
+    if optimizer is not None:
+        before = probe.detach().clone() if probe is not None else None
+        optimizer.step()
+        if probe is not None and before is not None:
+            delta = (probe.detach() - before).abs().max().item()
+    return total, norm.item(), delta
 
 
 def train(cfg: dict[str, Any]) -> None:
@@ -209,10 +260,8 @@ def train(cfg: dict[str, Any]) -> None:
         lora=strategy.lora.model_dump(),
         gradient_checkpointing=strategy.optimizer.gradient_checkpointing,
     )
-    net = model.load_transformer(train_lora=True, adapter_path=cfg["resume"])
-    trainable = {k: p for k, p in net.named_parameters() if p.requires_grad}
-    if not trainable or any(".lora_" not in k for k in trainable):
-        raise RuntimeError("Only LoRA parameters may receive gradients")
+    trainable = load_lora(model, cfg["resume"])
+    net = model.load_transformer()
     params = list(trainable.values())
     probe = next(p for k, p in trainable.items() if ".lora_B." in k)
     optimizer = torch.optim.AdamW(params, lr=cfg["learning_rate"], weight_decay=cfg["weight_decay"])
@@ -229,35 +278,31 @@ def train(cfg: dict[str, Any]) -> None:
         load_seconds=time.perf_counter() - started,
     )
     stream = batches(dataset, cfg, start * accum)
+    shape: list[int] = []
+
+    def losses() -> Iterator[torch.Tensor]:
+        for _ in range(accum):
+            batch = next(stream)
+            shape[:] = batch["gt"].shape
+            yield batch_loss(model, batch, sampler)
+
     for step in range(start + 1, steps + 1):
         if cuda:
             torch.cuda.synchronize(device)
             torch.cuda.reset_peak_memory_stats(device)
         tick = time.perf_counter()
-        optimizer.zero_grad(set_to_none=True)
-        total = 0.0
-        for _ in range(accum):
-            batch = next(stream)
-            loss = batch_loss(model, batch, sampler) / accum
-            if not torch.isfinite(loss):
-                raise FloatingPointError(f"Non-finite loss at step {step}")
-            loss.backward()
-            total += loss.item()
-        norm = torch.nn.utils.clip_grad_norm_(params, cfg["max_grad_norm"], error_if_nonfinite=True)
-        before = probe.detach().clone()
-        optimizer.step()
-        delta = (probe.detach() - before).abs().max().item()
+        total, norm, delta = accumulated_step(params, optimizer, losses(), accum, cfg["max_grad_norm"], probe=probe)
         if cuda:
             torch.cuda.synchronize(device)
         record(
             event="train",
             step=step,
             loss=total,
-            grad_norm=norm.item(),
+            grad_norm=norm,
             lora_max_delta=delta,
             seconds=time.perf_counter() - tick,
             peak_gib=torch.cuda.max_memory_allocated(device) / 2**30 if cuda else 0,
-            latent_shape=list(batch["gt"].shape),
+            latent_shape=shape,
         )
         if validation is not None and step % cfg["validate_every"] == 0:
             record(event="validation", step=step, loss=validate(model, validation, sampler, cfg["seed"]))

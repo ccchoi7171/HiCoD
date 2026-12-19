@@ -14,6 +14,8 @@ from torch import Tensor, nn
 from hicod.attention import JointAttention, Span, joint_attention
 
 if TYPE_CHECKING:
+    from ltx_core.model.transformer.transformer_args import TransformerArgs
+
     from hicod.memory import MemoryInput, ObservationMemoryBank
     from models.ltx import LTXVideo
 
@@ -52,11 +54,24 @@ def prepare_joint_input(
     frame_ids: tuple[int, ...],
     sigmas: Tensor,
     memory: MemoryInput | None = None,
+    *,
+    active_only: bool = False,
 ) -> JointInput:
-    """Restore observations over current [1,C,K,H,W] samples. Sigmas follow caller order."""
+    """Restore observations over current [1,C,K,H,W] samples. Sigmas follow caller order.
+
+    An active-only bank already contains exactly the selected observations in
+    chronological order. Its local offsets never replace the original frame IDs.
+    """
     ids = tuple(frame_ids)
-    if not ids or len(set(ids)) != len(ids) or any(type(i) is not int or not 0 <= i < bank.num_frames for i in ids):
+    if not ids or len(set(ids)) != len(ids) or any(type(i) is not int or i < 0 for i in ids):
         raise ValueError("Expected unique valid original frame indices")
+    if active_only:
+        if memory is not None:
+            raise ValueError("An active-only observation bank cannot provide memory")
+        if len(ids) != bank.num_frames or len(ids) != bank.latent.shape[1] or ids != tuple(sorted(ids)):
+            raise ValueError("Expected one packed observation per strictly increasing original frame index")
+    elif max(ids) >= bank.num_frames:
+        raise ValueError("Original frame index outside the observation bank")
     if active.shape != (1, bank.latent.shape[0], len(ids), *bank.canvas_size) or not active.is_floating_point():
         raise ValueError("Active canvas must be floating [1,C,K,H,W] matching the bank")
     if model.scale_factors != bank.scale_factors or model.patchifier.patch_size != (1, 1, 1):
@@ -66,7 +81,8 @@ def prepare_joint_input(
     if sigmas.shape != (len(ids),) or not ((sigmas >= 0) & (sigmas <= 1)).all():
         raise ValueError("Expected one finite flow sigma in [0,1] per active latent")
     order = torch.tensor(ids, device="cpu")
-    crop = bank.latent.index_select(1, order.to(bank.latent.device)).to(active)
+    crop = bank.latent if active_only else bank.latent.index_select(1, order.to(bank.latent.device))
+    crop = crop.to(active)
     state = model.spatial_state([crop], [bank.box], canvas_size=bank.canvas_size, fps=bank.fps, frame_ids=order)
     generated = state.denoise_mask.tensor.squeeze(-1).bool()
     tokens = torch.where(generated.unsqueeze(-1), model.patchify(active), state.clean_latent)
@@ -98,10 +114,37 @@ def prepare_joint_input(
     return JointInput(tokens, ranges, relative, actual, keyframes, timesteps, generated, active.shape, memory)
 
 
-def _masked(q, k, v, heads, mask, *, fallback):
+@dataclass(frozen=True)
+class _IsolatedActives:
+    tokens_per_frame: int
+
+
+def _masked(q, k, v, heads, mask, *, fallback, unmasked):
     if isinstance(mask, JointAttention):
         return joint_attention(q, k, v, heads, mask)
+    if isinstance(mask, _IsolatedActives):
+        # Q/K already carry the normal rank-based RoPE. Treat frames as
+        # separate batch rows only for self-attention, without a dense mask.
+        rows = (x.reshape(-1, mask.tokens_per_frame, x.shape[-1]) for x in (q, k, v))
+        return unmasked(*rows, heads).reshape_as(q)
     return fallback(q, k, v, heads, mask)
+
+
+def _run_video_blocks(net: nn.Module, args: TransformerArgs) -> Tensor:
+    enable_joint_attention(net)
+    perturbations = BatchedPerturbationConfig.empty(1, net.num_blocks, args.x.device, args.x.dtype)
+    result, _ = net._process_transformer_blocks(video=args, audio=None, perturbations=perturbations)
+    return net._process_output(net.scale_shift_table, net.norm_out, net.proj_out, result.x, result.timestep_embedding)
+
+
+def _forward_isolated(net: nn.Module, video: Modality, window: JointInput) -> Tensor:
+    cells = window.canvas_shape[-2] * window.canvas_shape[-1]
+    if video.latent.shape[1] != cells * len(window.active_ranges) or any(
+        span != (i * cells, (i + 1) * cells) for i, span in enumerate(window.active_ranges.values())
+    ):
+        raise ValueError("Isolation requires one complete canvas per active frame")
+    args = net.video_args_preprocessor.prepare(video, None)
+    return _run_video_blocks(net, replace(args, self_attention_mask=_IsolatedActives(cells)))
 
 
 def forward_with_memory(net: nn.Module, video: Modality, window: JointInput, backend: str) -> Tensor:
@@ -130,13 +173,10 @@ def forward_with_memory(net: nn.Module, video: Modality, window: JointInput, bac
     )
     if plan.valid_count != video.latent.shape[1]:
         raise ValueError("Memory token ranges do not match the input sequence")
-    enable_joint_attention(net)
     # Pass the immutable plan through the block arguments, including checkpoint
     # recomputation. Disable the single default rotation, not QK normalization.
     args = replace(args, positional_embeddings=None, self_attention_mask=plan)
-    perturbations = BatchedPerturbationConfig.empty(1, net.num_blocks, args.x.device, args.x.dtype)
-    result, _ = net._process_transformer_blocks(video=args, audio=None, perturbations=perturbations)
-    return net._process_output(net.scale_shift_table, net.norm_out, net.proj_out, result.x, result.timestep_embedding)
+    return _run_video_blocks(net, args)
 
 
 def enable_joint_attention(net: nn.Module) -> None:
@@ -146,7 +186,7 @@ def enable_joint_attention(net: nn.Module) -> None:
         handler = attn.masked_attention_function
         if isinstance(handler, partial) and handler.func is _masked:
             continue
-        attn.masked_attention_function = partial(_masked, fallback=handler)
+        attn.masked_attention_function = partial(_masked, fallback=handler, unmasked=attn.attention_function)
 
 
 def predict_joint(
@@ -157,11 +197,14 @@ def predict_joint(
     *,
     prompt_sigma: Tensor | float,
     backend: str = "sdpa",
+    isolate_actives: bool = False,
 ) -> Tensor:
     """Predict [1,active_tokens,C] velocities, zero outside generated cells.
 
     The prompt-side AdaLN requires one explicit global sigma. It is not
     inferred from the active timesteps or from any sampling schedule.
+    For a no-memory diagnostic, isolate_actives blocks all cross-frame
+    self-attention while preserving each frame's observations and positions.
     """
     if backend not in ("sdpa", "reference"):
         raise ValueError("Unknown joint attention backend")
@@ -169,6 +212,13 @@ def predict_joint(
     if prompt_sigma.numel() != 1 or not ((prompt_sigma >= 0) & (prompt_sigma <= 1)).all():
         raise ValueError("Expected one finite prompt sigma in [0,1]")
     with_memory = window.memory is not None and window.memory.token_count > 0
+    transformer_fn = None
+    if isolate_actives:
+        if window.memory is not None:
+            raise ValueError("Active isolation requires a window without memory")
+        transformer_fn = partial(_forward_isolated, window=window)
+    elif with_memory:
+        transformer_fn = partial(forward_with_memory, window=window, backend=backend)
     velocity = model(
         window.tokens,
         context=context,
@@ -177,7 +227,7 @@ def predict_joint(
         timesteps=window.timesteps,
         keyframes_mask=window.keyframes_mask,
         positions=window.actual_positions if with_memory else window.relative_positions,
-        transformer_fn=partial(forward_with_memory, window=window, backend=backend) if with_memory else None,
+        transformer_fn=transformer_fn,
     )
     n = window.active_count
     return velocity[:, :n].masked_fill(~window.generation_mask[:, :n, None], 0)
